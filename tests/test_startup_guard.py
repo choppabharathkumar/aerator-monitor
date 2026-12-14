@@ -1,5 +1,5 @@
 """
-Tests for startup secrets validation and main.py hardware-mode refusal guard.
+Tests for startup secrets validation, safe Wokwi config defaults, and main.py guard.
 """
 
 import builtins
@@ -10,8 +10,17 @@ import config
 from core.secrets_validator import validate_runtime_secrets
 
 
-def test_validator_allows_missing_secrets_in_simulation_mode(capsys):
-    assert validate_runtime_secrets(True, None, ["+919800000001"]) is True
+def test_config_ships_with_safe_wokwi_defaults():
+    assert config.USE_SIM_SENSOR is True
+    assert config.USE_MODEM is False
+    assert config.CALIBRATION_MODE is False
+    assert config.MODEM_TEST_MODE is False
+    assert config.ENABLE_CALL is False
+    assert config.USE_TELEGRAM is False
+
+
+def test_validator_allows_missing_secrets_in_simulation_only_mode(capsys):
+    assert validate_runtime_secrets(True, None, ["+919800000001"], use_modem=False, use_telegram=False) is True
     out = capsys.readouterr().out
     assert "simulation mode" in out
 
@@ -31,13 +40,63 @@ def test_validator_refuses_placeholder_numbers_when_sim_false(capsys):
     assert "placeholder" in out
 
 
+def test_validator_refuses_sim_true_with_modem_true_and_placeholders(capsys):
+    fake_secrets = types.SimpleNamespace(ALERT_NUMBERS=["+919800000001", "+919800000002"])
+    assert (
+        validate_runtime_secrets(
+            True,
+            fake_secrets,
+            ["+919800000001", "+919800000002"],
+            use_modem=True,
+        )
+        is False
+    )
+    out = capsys.readouterr().out
+    assert "[FATAL ERROR]" in out
+    assert "placeholder" in out
+
+
+def test_validator_accepts_sim_true_with_modem_true_and_real_numbers():
+    real_secrets = types.SimpleNamespace(ALERT_NUMBERS=["+919912345678", "+919987654321"])
+    assert (
+        validate_runtime_secrets(
+            True,
+            real_secrets,
+            ["+919800000001", "+919800000002"],
+            use_modem=True,
+        )
+        is True
+    )
+
+
+def test_validator_refuses_sim_true_with_telegram_true_and_placeholder_secrets(capsys):
+    bad_telegram = types.SimpleNamespace(
+        ALERT_NUMBERS=["+919912345678", "+919987654321"],
+        WIFI_SSID="your-hotspot-name",
+        WIFI_PASSWORD="real-password",
+        TELEGRAM_BOT_TOKEN="real-token",
+        TELEGRAM_CHAT_ID="987654321",
+    )
+    assert (
+        validate_runtime_secrets(
+            True,
+            bad_telegram,
+            ["+919800000001", "+919800000002"],
+            use_telegram=True,
+        )
+        is False
+    )
+    out = capsys.readouterr().out
+    assert "[FATAL ERROR]" in out
+    assert "WIFI_SSID" in out
+
+
 def test_validator_accepts_real_numbers_when_sim_false():
     real_secrets = types.SimpleNamespace(ALERT_NUMBERS=["+919912345678", "+919987654321"])
     assert validate_runtime_secrets(False, real_secrets, ["+919800000001", "+919800000002"]) is True
 
 
 def test_main_refuses_to_start_when_sim_false_and_secrets_missing(monkeypatch, capsys):
-    # Provide a stub `machine` module so main.py can be imported on PC
     fake_machine = types.ModuleType("machine")
     fake_machine.Pin = object
     fake_machine.ADC = object
@@ -45,7 +104,6 @@ def test_main_refuses_to_start_when_sim_false_and_secrets_missing(monkeypatch, c
     monkeypatch.setitem(sys.modules, "machine", fake_machine)
     monkeypatch.delitem(sys.modules, "secrets", raising=False)
 
-    # Simulate ImportError when `import secrets` is attempted
     real_import = builtins.__import__
 
     def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -71,7 +129,7 @@ def test_main_refuses_to_start_when_sim_false_and_secrets_missing(monkeypatch, c
     assert called_notifier == []
 
 
-def test_main_refuses_to_start_when_sim_false_and_secrets_has_placeholders(monkeypatch, capsys):
+def test_main_refuses_to_start_when_sim_true_modem_true_and_placeholders(monkeypatch, capsys):
     fake_machine = types.ModuleType("machine")
     fake_machine.Pin = object
     fake_machine.ADC = object
@@ -81,7 +139,8 @@ def test_main_refuses_to_start_when_sim_false_and_secrets_has_placeholders(monke
     fake_secrets = types.ModuleType("secrets")
     fake_secrets.ALERT_NUMBERS = ["+919800000001", "+919800000002"]
     monkeypatch.setitem(sys.modules, "secrets", fake_secrets)
-    monkeypatch.setattr(config, "USE_SIM_SENSOR", False)
+    monkeypatch.setattr(config, "USE_SIM_SENSOR", True)
+    monkeypatch.setattr(config, "USE_MODEM", True)
 
     import main
     called_notifier = []
@@ -94,3 +153,22 @@ def test_main_refuses_to_start_when_sim_false_and_secrets_has_placeholders(monke
     assert "[FATAL ERROR]" in out
     assert "placeholder" in out
     assert called_notifier == []
+
+
+def test_main_load_secrets_succeeds_when_sim_true_modem_true_and_real_numbers(monkeypatch):
+    fake_machine = types.ModuleType("machine")
+    fake_machine.Pin = object
+    fake_machine.ADC = object
+    fake_machine.UART = object
+    monkeypatch.setitem(sys.modules, "machine", fake_machine)
+
+    real_secrets = types.ModuleType("secrets")
+    real_secrets.ALERT_NUMBERS = ["+919912345678", "+919987654321"]
+    monkeypatch.setitem(sys.modules, "secrets", real_secrets)
+    monkeypatch.setattr(config, "USE_SIM_SENSOR", True)
+    monkeypatch.setattr(config, "USE_MODEM", True)
+
+    import main
+    mod, ok = main._load_secrets()
+    assert ok is True
+    assert mod is real_secrets

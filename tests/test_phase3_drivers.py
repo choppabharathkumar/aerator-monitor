@@ -7,7 +7,13 @@ import math
 from core.monitor_config import MonitorConfig
 from core.rms_math import compute_ac_rms_mv, mv_rms_to_amps
 from core.state_machine import AeratorStateMachine
-from device.modem_notifier import ModemNotifier, is_network_registered, parse_csq_rssi
+from device.modem_notifier import (
+    ModemNotifier,
+    is_network_registered,
+    parse_cereg_status,
+    parse_cireg_status,
+    parse_csq_rssi,
+)
 from tests.fakes import FakeClock, FakeSensor
 
 
@@ -70,8 +76,12 @@ def test_at_response_parsers():
     assert is_network_registered("+CREG: 0,5\r\nOK") is True
     assert is_network_registered("+CEREG: 0,2\r\nOK") is False
 
+    assert "1 (registered home)" in parse_cereg_status("+CEREG: 0,1\r\nOK")
+    assert "1 (IMS/VoLTE registered)" == parse_cireg_status("+CIREG: 1,1\r\nOK")
+    assert "0 (IMS not registered)" == parse_cireg_status("+CIREG: 0,0\r\nOK")
 
-def test_modem_notifier_init_and_send_sms_to_two_numbers():
+
+def test_modem_notifier_init_and_send_sms_to_two_numbers(capsys):
     clock = FakeClock()
     uart = FakeUart()
 
@@ -85,6 +95,8 @@ def test_modem_notifier_init_and_send_sms_to_two_numbers():
             return "\r\n+CEREG: 0,1\r\n+CREG: 0,1\r\nOK\r\n"
         if c == "AT+CSQ":
             return "\r\n+CSQ: 21,0\r\n\r\nOK\r\n"
+        if c == "AT+CIREG?":
+            return "\r\n+CIREG: 1,1\r\n\r\nOK\r\n"
         if c.startswith("AT+CMGS="):
             return "\r\n> "
         if "\x1a" in cmd:
@@ -99,7 +111,7 @@ def test_modem_notifier_init_and_send_sms_to_two_numbers():
         uart=uart,
     )
 
-    for _ in range(15):
+    for _ in range(20):
         modem.tick()
         clock.advance_ms(50)
 
@@ -118,6 +130,11 @@ def test_modem_notifier_init_and_send_sms_to_two_numbers():
     pos2 = tx_joined.find('AT+CMGS="+919800000002"')
     assert 0 <= pos1 < pos2
     assert tx_joined.count("ALERT: Aerator STOPPED. Pond1\x1a") == 2
+
+    out = capsys.readouterr().out
+    assert "Network registration: +CEREG 1 (registered home)" in out
+    assert "Signal CSQ: 21" in out
+    assert "IMS/VoLTE (AT+CIREG?): 1 (IMS/VoLTE registered)" in out
 
 
 def test_modem_notifier_no_sim_never_ready_and_resets(capsys):
@@ -204,6 +221,8 @@ def test_modem_notifier_error_response_3_retries_gives_up_reports_failure_and_re
             return "\r\n+CEREG: 0,1\r\nOK\r\n"
         if c == "AT+CSQ":
             return "\r\n+CSQ: 15,0\r\nOK\r\n"
+        if c == "AT+CIREG?":
+            return "\r\nERROR\r\n"
         if c.startswith("AT+CMGS="):
             return "\r\nERROR\r\n"  # Force SMS failure
         return ""
@@ -211,7 +230,7 @@ def test_modem_notifier_error_response_3_retries_gives_up_reports_failure_and_re
     uart.auto_responder = responder
     modem = ModemNotifier(clock=clock, numbers=["+919800000001"], pwrkey_pin=-1, uart=uart)
 
-    for _ in range(15):
+    for _ in range(20):
         modem.tick()
         clock.advance_ms(50)
     assert modem.is_ready() is True
@@ -226,7 +245,8 @@ def test_modem_notifier_error_response_3_retries_gives_up_reports_failure_and_re
     assert modem.failed_count() == 1
     assert any("AT+CRESET" in t for t in uart.tx_history)
     out = capsys.readouterr().out
-    assert "FAILURE: Giving up SMS to +919800000001 after 3 retries." in out
+    assert "step=SMS_PROMPT (AT+CMGS)" in out
+    assert "FAILURE: Giving up SMS to +919800000001 after 3 retries" in out
 
 
 def test_modem_notifier_slow_sms_never_blocks_measurement_loop():
@@ -244,6 +264,8 @@ def test_modem_notifier_slow_sms_never_blocks_measurement_loop():
             return "\r\n+CEREG: 0,1\r\nOK\r\n"
         if c == "AT+CSQ":
             return "\r\n+CSQ: 19,0\r\nOK\r\n"
+        if c == "AT+CIREG?":
+            return "\r\n+CIREG: 0,0\r\nOK\r\n"
         if c.startswith("AT+CMGS="):
             return "\r\n> "
         if "\x1a" in cmd:
@@ -257,7 +279,7 @@ def test_modem_notifier_slow_sms_never_blocks_measurement_loop():
     sensor = FakeSensor(amps=5.5)
     sm = AeratorStateMachine(clock=clock, sensor=sensor, notifier=modem, cfg=MonitorConfig())
 
-    for _ in range(15):
+    for _ in range(20):
         modem.tick()
         clock.advance_ms(50)
     assert modem.is_ready() is True
@@ -304,6 +326,8 @@ def test_modem_notifier_experimental_call_behind_flag():
             return "\r\n+CEREG: 0,1\r\nOK\r\n"
         if c == "AT+CSQ":
             return "\r\n+CSQ: 19,0\r\nOK\r\n"
+        if c == "AT+CIREG?":
+            return "\r\n+CIREG: 1,1\r\nOK\r\n"
         if c.startswith("AT+CMGS="):
             return "\r\n> "
         if "\x1a" in cmd:
@@ -320,7 +344,7 @@ def test_modem_notifier_experimental_call_behind_flag():
         uart=uart,
     )
 
-    for _ in range(15):
+    for _ in range(20):
         modem.tick()
         clock.advance_ms(50)
 

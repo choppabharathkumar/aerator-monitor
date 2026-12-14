@@ -360,6 +360,27 @@ def test_worst_case_alert_delay_bound_about_35s():
     assert 30 <= alert_time_s <= 35
 
 
+def test_alert_delay_fires_at_exact_boundary_not_one_second_late():
+    """Verify alert fires when elapsed == ALERT_DELAY_SECONDS * 1000 (>=, not >)."""
+    sm, clock, sensor, notifier, _ = _make_system(alert_delay_seconds=30)
+    _enter_running(sm, clock, sensor, 5.5)
+
+    # Drop to 0 A until STOP_PENDING is entered
+    sensor.amps = 0.0
+    while sm.state() != STATE_STOP_PENDING:
+        _step_seconds(sm, clock, 1)
+
+    # At 29s elapsed in STOP_PENDING, no alert yet
+    _step_seconds(sm, clock, 29)
+    assert sm.state() == STATE_STOP_PENDING
+    assert notifier.messages == []
+
+    # At exact 30s (30,000 ms) elapsed, alert must fire immediately
+    _step_seconds(sm, clock, 1)
+    assert sm.state() == STATE_STOPPED_ALERTED
+    assert len(notifier.messages) == 1
+
+
 def test_daily_alive_sms_flag():
     # Default OFF: 25 hours produces 0 alive messages
     sm_off, clock_off, sensor_off, notif_off, _ = _make_system(daily_alive_enabled=False)

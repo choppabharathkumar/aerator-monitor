@@ -32,6 +32,7 @@
 | **T-10** | `test_threshold_edges_exact_equality_holds_state` | Exact `3.0 A` (`== RUN_ON_AMPS`) and `2.0 A` (`== RUN_OFF_AMPS`) hold state | **PASS** |
 | **T-11** | `test_30bit_tick_wraparound_stop_and_recovery` | `ticks_ms()` rolling past `2^30 -> 0` completes stop & recovery timers accurately | **PASS** |
 | **T-12** | `test_worst_case_alert_delay_bound_about_35s` | Sudden motor stop triggers alert within `30 <= t <= 35` s (33 s observed) | **PASS** |
+| **T-12b** | `test_alert_delay_fires_at_exact_boundary_not_one_second_late` | Fires at exact `30,000 ms` (`>=`, verified via mutation test) | **PASS** |
 | **T-13** | `test_daily_alive_sms_flag` | Daily alive SMS stays OFF by default and fires at 24 h when enabled | **PASS** |
 | **T-14** | `test_config_module_matches_state_machine_settings` | `build_monitor_config(config)` matches `config.py` constants 1-to-1 | **PASS** |
 | **T-15** | `test_full_alert_scenario_using_config_module_values` | Config-driven stop->alert->recover SLA check | **PASS** |
@@ -50,7 +51,9 @@
 | **P3-08** | `test_modem_notifier_slow_sms_never_blocks_measurement_loop` | 15 s slow carrier reply never blocks 1 Hz sampling loop | **PASS** |
 | **P3-09** | `test_modem_notifier_experimental_call_behind_flag` | `ATD<num>;` then `ATH` after 15 s when `ENABLE_CALL=True` | **PASS** |
 | **P3-10** | `test_main_refuses_to_start_when_sim_false_and_secrets_missing` | Loud `[FATAL ERROR]`, no SMS/notifier started when `USE_SIM_SENSOR=False` & no `secrets.py` | **PASS** |
-| **P3-11** | `test_main_refuses_to_start_when_sim_false_and_secrets_has_placeholders` | Loud `[FATAL ERROR]`, no SMS/notifier started when `secrets.py` has placeholders | **PASS** |
+| **P3-11** | `test_main_refuses_to_start_when_sim_true_modem_true_and_placeholders` | Loud `[FATAL ERROR]`, no SMS/notifier started when `USE_SIM_SENSOR=True`, `USE_MODEM=True` & placeholders | **PASS** |
+| **P3-12** | `test_main_load_secrets_succeeds_when_sim_true_modem_true_and_real_numbers` | Accepts real numbers with `USE_SIM_SENSOR=True` & `USE_MODEM=True` | **PASS** |
+| **P3-13** | `test_config_ships_with_safe_wokwi_defaults` | `USE_SIM_SENSOR=True`, `USE_MODEM=False`, `CALIBRATION_MODE=False`, `MODEM_TEST_MODE=False` | **PASS** |
 
 ## 5. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon

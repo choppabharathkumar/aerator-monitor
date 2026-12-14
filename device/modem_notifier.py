@@ -2,9 +2,10 @@
 Non-blocking SIMCom A7670C 4G LTE modem driver (UART2 AT commands + SMS queue).
 
 Supports Jio 4G SMS without blocking the main loop or tripping the watchdog:
-- Power-on (optional PWRKEY) & init sequence: AT -> ATE0 -> CPIN? -> CEREG?/CREG? -> CSQ -> CMGF=1
+- Power-on (optional PWRKEY) & init sequence: AT -> ATE0 -> CPIN? -> CEREG?/CREG? -> CSQ -> CIREG? -> CMGF=1
+- Logs CEREG registration, CSQ signal, and IMS/VoLTE status (AT+CIREG? for SIMCom A7670/A7672; unverified on physical hardware)
 - Queues SMS to all configured phone numbers in secrets.py
-- 3 retries per SMS with per-step timeouts
+- 3 retries per SMS with per-step timeouts and detailed failing-step logs
 - Automatic modem reset (AT+CRESET / PWRKEY pulse) if modem hangs or stops responding
 - Optional experimental voice ring call behind ENABLE_CALL=False (requires VoLTE)
 """
@@ -49,6 +50,50 @@ def is_network_registered(response: str) -> bool:
     return False
 
 
+def parse_cereg_status(response: str) -> str:
+    """Extract human-readable registration status from +CEREG or +CREG response."""
+    labels = {
+        "0": "0 (not searching)",
+        "1": "1 (registered home)",
+        "2": "2 (searching)",
+        "3": "3 (denied)",
+        "5": "5 (registered roaming)",
+    }
+    for prefix in ("+CEREG:", "+CREG:"):
+        idx = response.find(prefix)
+        if idx >= 0:
+            line = response[idx + len(prefix):].splitlines()[0]
+            parts = line.split(",")
+            if len(parts) >= 2:
+                stat = parts[1].strip()
+                return "{} {}".format(prefix[:-1], labels.get(stat, stat))
+    return "unknown"
+
+
+def parse_cireg_status(response: str):
+    """
+    Parse `+CIREG: <n>,<stat>` IMS/VoLTE status (SIMCom A7670/A7672 series).
+
+    Note: Command exists on SIMCom A7670/A7672 AT manuals, but is unverified
+    against your specific module firmware until Day 4-5 bench testing.
+    """
+    labels = {
+        "0": "0 (IMS not registered)",
+        "1": "1 (IMS/VoLTE registered)",
+        "2": "2 (IMS searching)",
+        "3": "3 (IMS denied)",
+    }
+    idx = response.find("+CIREG:")
+    if idx < 0:
+        return None
+    line = response[idx + 7:].splitlines()[0]
+    parts = line.split(",")
+    if len(parts) >= 2:
+        stat = parts[1].strip()
+        return labels.get(stat, stat)
+    return line.strip()
+
+
 class ModemNotifier(INotifier):
     """Non-blocking A7670C AT-command SMS & experimental VoLTE ring notifier."""
 
@@ -62,6 +107,7 @@ class ModemNotifier(INotifier):
     _ST_INIT_CPIN = "INIT_CPIN"
     _ST_INIT_REG = "INIT_REG"
     _ST_INIT_CSQ = "INIT_CSQ"
+    _ST_INIT_CIREG = "INIT_CIREG"
     _ST_INIT_CMGF = "INIT_CMGF"
     _ST_READY = "READY"
     _ST_SMS_PROMPT = "SMS_PROMPT"
@@ -103,6 +149,8 @@ class ModemNotifier(INotifier):
 
         self._rx_buf = ""
         self._signal = "N/A"
+        self._reg_status = "unknown"
+        self._ims_status = "unqueried"
         self._ready = False
         self._queue = []  # Items: {"kind": "sms"|"call", "number": str, "msg": str, "retries": int}
         self._active = None
@@ -264,6 +312,8 @@ class ModemNotifier(INotifier):
                 self._send_at("AT+CEREG?;+CREG?")
                 self._cmd_sent = True
             elif is_network_registered(self._rx_buf):
+                self._reg_status = parse_cereg_status(self._rx_buf)
+                print("[MODEM] Network registration: {}".format(self._reg_status))
                 self._init_attempts = 0
                 self._enter(self._ST_INIT_CSQ)
             elif elapsed >= 2500:
@@ -282,10 +332,28 @@ class ModemNotifier(INotifier):
                 rssi = parse_csq_rssi(self._rx_buf)
                 if rssi is not None:
                     self._signal = rssi
+                print("[MODEM] Signal CSQ: {}".format(self._signal))
                 self._init_attempts = 0
-                self._enter(self._ST_INIT_CMGF)
+                self._enter(self._ST_INIT_CIREG)
             elif elapsed >= 2000:
                 self._handle_cmd_failure(self._ST_INIT_CSQ)
+
+        elif self._state == self._ST_INIT_CIREG:
+            # Query IMS/VoLTE status (AT+CIREG? on SIMCom A7670/A7672; non-fatal for SMS)
+            if not self._cmd_sent:
+                self._send_at("AT+CIREG?")
+                self._cmd_sent = True
+            elif "+CIREG:" in self._rx_buf and "OK" in self._rx_buf:
+                parsed = parse_cireg_status(self._rx_buf)
+                self._ims_status = parsed if parsed is not None else "unknown"
+                print("[MODEM] IMS/VoLTE (AT+CIREG?): {}".format(self._ims_status))
+                self._init_attempts = 0
+                self._enter(self._ST_INIT_CMGF)
+            elif "ERROR" in self._rx_buf or elapsed >= 1500:
+                self._ims_status = "unsupported or unavailable"
+                print("[MODEM] IMS/VoLTE (AT+CIREG?): {}".format(self._ims_status))
+                self._init_attempts = 0
+                self._enter(self._ST_INIT_CMGF)
 
         elif self._state == self._ST_INIT_CMGF:
             if not self._cmd_sent:
@@ -294,7 +362,11 @@ class ModemNotifier(INotifier):
             elif "OK" in self._rx_buf:
                 self._ready = True
                 self._init_attempts = 0
-                print("[MODEM] Ready for SMS (Signal CSQ: {})".format(self._signal))
+                print(
+                    "[MODEM] Ready for SMS (Reg: {}, CSQ: {}, IMS: {})".format(
+                        self._reg_status, self._signal, self._ims_status
+                    )
+                )
                 self._enter(self._ST_READY)
             elif "ERROR" in self._rx_buf or elapsed >= 2000:
                 self._handle_cmd_failure(self._ST_INIT_CMGF)
@@ -313,8 +385,10 @@ class ModemNotifier(INotifier):
                 self._cmd_sent = True
             elif ">" in self._rx_buf:
                 self._enter(self._ST_SMS_BODY)
-            elif "ERROR" in self._rx_buf or elapsed >= 5000:
-                self._fail_active_item()
+            elif "ERROR" in self._rx_buf:
+                self._fail_active_item("SMS_PROMPT (AT+CMGS)", self._rx_buf.strip())
+            elif elapsed >= 5000:
+                self._fail_active_item("SMS_PROMPT (AT+CMGS)", "timeout waiting for '>' prompt")
 
         elif self._state == self._ST_SMS_BODY:
             if not self._cmd_sent:
@@ -326,8 +400,10 @@ class ModemNotifier(INotifier):
                 self._active = None
                 self._consecutive_failures = 0
                 self._enter(self._ST_READY)
-            elif "ERROR" in self._rx_buf or elapsed >= 20000:
-                self._fail_active_item()
+            elif "ERROR" in self._rx_buf:
+                self._fail_active_item("SMS_BODY (Ctrl-Z submit)", self._rx_buf.strip())
+            elif elapsed >= 20000:
+                self._fail_active_item("SMS_BODY (Ctrl-Z submit)", "timeout waiting for +CMGS/OK")
 
         elif self._state == self._ST_CALL_DIAL:
             if not self._cmd_sent:
@@ -360,21 +436,31 @@ class ModemNotifier(INotifier):
                 else:
                     self._enter(self._ST_READY)
 
-    def _fail_active_item(self) -> None:
+    def _fail_active_item(self, step_name: str = "SMS", reason: str = "unknown") -> None:
         self._active["retries"] += 1
         self._consecutive_failures += 1
-        if self._active["retries"] < self.MAX_RETRIES:
-            print(
-                "[MODEM] SMS failed to {}; retry {}/{}".format(
-                    self._active["number"], self._active["retries"], self.MAX_RETRIES
-                )
+        clean_reason = " ".join(reason.split()) if reason else "unknown"
+        print(
+            "[MODEM] SMS step failed -> step={}, reason={}, number={}, attempt={}/{}".format(
+                step_name,
+                clean_reason,
+                self._active["number"],
+                self._active["retries"],
+                self.MAX_RETRIES,
             )
+        )
+        if self._active["retries"] < self.MAX_RETRIES:
             self._enter(self._ST_WAIT_RETRY)
         else:
             self._failed_count += 1
-            print("[MODEM] FAILURE: Giving up SMS to {} after {} retries.".format(
-                self._active["number"], self.MAX_RETRIES
-            ))
+            print(
+                "[MODEM] FAILURE: Giving up SMS to {} after {} retries (last step: {}, reason: {}).".format(
+                    self._active["number"],
+                    self.MAX_RETRIES,
+                    step_name,
+                    clean_reason,
+                )
+            )
             self._active = None
             if self._consecutive_failures >= self.MAX_RETRIES:
                 self._trigger_reset()

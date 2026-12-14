@@ -130,18 +130,33 @@ py -m mpremote connect COM3 repl
 
 ---
 
-## 7. Safe Bench Testing (Small Lamp / Hairdryer / Fan) & Calibration
+## 7. `config.py` Mode Flags (Wokwi -> Bench -> Real Pond)
+
+`config.py` ships with **safe Wokwi simulation defaults**. Change only the flags listed below as you progress:
+
+| Stage | `USE_SIM_SENSOR` | `USE_MODEM` | `CALIBRATION_MODE` | `MODEM_TEST_MODE` | `secrets.py` Required? |
+|-------|------------------|-------------|--------------------|-------------------|------------------------|
+| **1. Wokwi Simulation (Shipped Default)** | `True` | `False` | `False` | `False` | Optional (falls back to `secrets_example.py`) |
+| **2. Desk CT Calibration (Serial only)** | `False` | `False` | `True` | `False` | **Yes** (real phone numbers required) |
+| **3. Desk Jio Modem Test (Pot or CT)** | `True` or `False` | `True` | `False` | `True` | **Yes** (real phone numbers required) |
+| **4. Real Pond Production Install** | `False` | `True` | `False` | `False` | **Yes** (real phone numbers required) |
+
+*(Optional: keep `ENABLE_CALL = False` unless you have verified VoLTE `AT+CIREG?` on your A7670C; `USE_TELEGRAM = True` also requires real Wi-Fi/Telegram credentials in `secrets.py`.)*
+
+---
+
+## 8. Safe Bench Testing (Line Splitter + Small Load) & Calibration
 
 **Test at your desk BEFORE touching the pond panel:**
-1. Build a short **single-wire splitter** (or split the outer jacket of an extension cord *without cutting inner insulation* so ONLY the **Live (brown/red)** single conductor passes through the SCT-013 clamp — never clamp both Live and Neutral together).
-2. Plug in a known resistive/motor test load (e.g., a 1000 W hairdryer ~`4.3 A` or a table fan ~`0.3 A`, or loop the single Live wire **5 times** through the CT jaw so a `1 A` load reads as `5 A`!).
+1. **Use an off-the-shelf AC line splitter** (such as a commercial clamp-meter line splitter plug/adapter). A normal 2-core mains cable **cannot** be clamped because Live and Neutral currents cancel out to ~0 A, and you must **NEVER cut or strip a mains cord yourself**.
+2. Plug a known resistive/motor test load (e.g., a hairdryer or small fan) into the line splitter and clip the SCT-013 around the **1x or 10x single-line loop** of the splitter.
 3. In `config.py`, set:
    - `USE_SIM_SENSOR = False`
    - `CALIBRATION_MODE = True`
    - `CT_RATIO` and `BURDEN_OHMS` for your SCT-013 model.
 4. Watch the Serial output:
    `[CAL] method=standard | n=1050 (10500 sps, 210.0/cyc) | DC=1648.2 mV | Vrms=82.40 mV | Irms=4.99 A`
-5. Compare `Irms` with a handheld clamp meter on the same wire and adjust `CAL_FACTOR = clamp_meter_amps / esp32_irms`.
+5. Compare `Irms` with a handheld clamp meter on the same line splitter loop and adjust `CAL_FACTOR = clamp_meter_amps / esp32_irms`.
 6. Once calibrated, set `CALIBRATION_MODE = False`.
 
 ### Configuring Motor Thresholds (Catching Broken Belt/Gearbox)
@@ -152,12 +167,12 @@ py -m mpremote connect COM3 repl
 ### Testing the Jio 4G Modem (`MODEM_TEST_MODE`)
 1. Insert an active Jio SIM (PIN unlocked, SMS plan active) into the A7670C with antenna attached and 5 V ≥ 2 A PSU connected.
 2. Set `USE_MODEM = True` and `MODEM_TEST_MODE = True` in `config.py`.
-3. Boot the ESP32 and watch the AT log in Serial (`AT` -> `ATE0` -> `AT+CPIN?` -> `AT+CEREG?;+CREG?` -> `AT+CSQ` -> `AT+CMGF=1` -> `AT+CMGS`).
+3. Boot the ESP32 and watch the AT log in Serial (`AT` -> `ATE0` -> `AT+CPIN?` -> `AT+CEREG?;+CREG?` -> `AT+CSQ` -> `AT+CIREG?` -> `AT+CMGF=1` -> `AT+CMGS`).
 4. Confirm you receive `"Aerator Monitor online. Signal: X. Armed."` on both numbers, then set `MODEM_TEST_MODE = False` for production so reboots don't send extra SMS.
 
 ---
 
-## 8. Troubleshooting Table
+## 9. Troubleshooting Table
 
 | Symptom | Likely Cause | Fix |
 |---------|--------------|-----|
@@ -171,11 +186,11 @@ py -m mpremote connect COM3 repl
 
 ---
 
-## 9. ELECTRICAL SAFETY (MUST READ BEFORE PANEL WORK)
+## 10. ELECTRICAL SAFETY (MUST READ BEFORE PANEL WORK)
 
 > **DANGER — LETHAL MAINS VOLTAGE (230 V / 415 V AC):**
-> - **Clamp ONE phase wire only!** On single-phase motors, clamp **Live (L) only** (not the whole 2-core/3-core cable). On **3-phase motors**, clamp **ONE phase wire (R, Y, or B) only**—never clamp all 3 phases together, and watch that your motor phase load matches your thresholds.
-> - **NEVER cut, strip, or touch bare live conductors.** The SCT-013 clips around existing *insulated* single-core wire.
+> - **Clamp ONE phase wire only!** A normal 2-core cable **cannot** be clamped because the opposing Live and Neutral currents cancel out to ~0 A. On single-phase motors, clamp **Live (L) only**. On **3-phase motors**, clamp **ONE phase wire (R, Y, or B) only**—never clamp all 3 phases together, and match your thresholds to single-phase motor current.
+> - **Use a commercial line splitter cord for desk testing**—**NEVER cut or strip a mains cord yourself** and never touch bare live conductors. The SCT-013 clips around existing *insulated* single-core wire.
 > - **Switch OFF the main isolator/MCB** and verify zero voltage with a tester/multimeter before opening or mounting anything inside the starter panel.
 > - Keep the ESP32, modem, and low-voltage breadboard/PCB inside a dry insulated enclosure away from water splash and exposed contactor terminals.
-> - **Get a qualified electrician** to install the CT clamp inside your pond starter panel.
+> - **Get a qualified electrician** to build any test adapter or install the CT clamp inside your pond starter panel.

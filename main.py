@@ -22,10 +22,11 @@ from device.status_led import StatusLed
 
 def _load_secrets():
     """
-    Load secrets module and validate against simulation vs real-hardware mode.
+    Load secrets module and validate against active sensor/notifier flags.
 
-    Returns `(secrets_mod, is_valid)`. In real hardware mode (USE_SIM_SENSOR=False),
-    refuses startup loudly if `secrets.py` is missing or has placeholder numbers.
+    Returns `(secrets_mod, is_valid)`. Whenever real CT sensing (USE_SIM_SENSOR=False)
+    or real messaging (USE_MODEM=True or USE_TELEGRAM=True) is enabled, refuses startup
+    loudly if `secrets.py` is missing, empty, or contains placeholder values.
     """
     import secrets_example
     placeholder_numbers = getattr(secrets_example, "ALERT_NUMBERS", [])
@@ -36,7 +37,15 @@ def _load_secrets():
     except ImportError:
         secrets_mod = None
 
-    if not validate_runtime_secrets(config.USE_SIM_SENSOR, secrets_mod, placeholder_numbers):
+    ok = validate_runtime_secrets(
+        config.USE_SIM_SENSOR,
+        secrets_mod,
+        placeholder_numbers,
+        use_modem=config.USE_MODEM,
+        use_telegram=config.USE_TELEGRAM,
+        example_mod=secrets_example,
+    )
+    if not ok:
         return None, False
 
     return (secrets_mod if secrets_mod is not None else secrets_example), True
