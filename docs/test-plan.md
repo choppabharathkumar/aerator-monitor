@@ -1,31 +1,53 @@
 # Test Plan — Aerator Monitor
 
 ## 1. Test Strategy
-1. **PC Unit Tests (`pytest`):** Test `core/` in isolation using `FakeClock` (with 30-bit tick wraparound support) and `FakeNotifier`. Zero hardware required.
-2. **Wokwi Simulation Tests:** Verify real MicroPython timing, GPIO34 ADC reading, GPIO27 button debouncing, GPIO2 LED patterns, and Serial alert output end-to-end.
-3. **Phase 3 Bench / Hardware Tests:** Verify `AdcCurrentSensor` sample rate and clamp-meter calibration, plus `ModemNotifier` AT command sequences with a live Jio 4G SIM.
+1. **PC Unit Tests (`pytest`):** Test `core/` and `ModemNotifier` AT state machine in isolation using `FakeClock` (30-bit tick wraparound), `FakeSensor`, `FakeNotifier`, and `FakeUart`. Zero hardware required.
+2. **Wokwi Simulation Tests:** Verify MicroPython timing, GPIO34 pot reading, GPIO27 button debouncing, GPIO2 LED patterns, and Serial alert output end-to-end.
+3. **Day 4–5 Bench / Hardware Tests:** Verify `AdcCurrentSensor` sample rate and clamp-meter calibration, plus `ModemNotifier` AT command sequences with a live Jio 4G SIM.
 
 ## 2. Phase 1 Checks (Foundation & Simulation)
 
 | ID | Check | Expected Result | Status |
 |----|-------|-----------------|--------|
-| **P1-01** | Python syntax & `core/` pure-Python import check on PC | All `.py` files compile cleanly; `core/` imports without `machine`/`uos`/`abc` | **PASS** (`compileall` + Python 3.13.1 import check) |
-| **P1-02** | `secrets.py` protection check | `secrets.py` ignored by `.gitignore`; only `secrets_example.py` present in repo | **PASS** (`git status` verified) |
-| **P1-03** | Wokwi circuit & MicroPython smoke test (`diagram.json` + `main.py`) | Boot banner prints (`Signal: N/A. Armed.`); pot sweeps `0.00–10.00 A`; button toggles `ARMED`/`DISARMED` and LED blink | Pending user run in Wokwi (`diagram.json` JSON validated) |
+| **P1-01** | Python syntax & `core/` pure-Python import check on PC | All `.py` files compile cleanly; `core/` imports without `machine`/`uos`/`abc` | **PASS** |
+| **P1-02** | `secrets.py` protection check | `secrets.py` ignored by `.gitignore`; only `secrets_example.py` present in repo | **PASS** |
+| **P1-03** | Wokwi circuit & MicroPython smoke test (`diagram.json` + `main.py`) | Boot banner prints; pot sweeps `0.00–10.00 A`; button toggles `ARMED`/`DISARMED` | Manual Wokwi run |
 
-## 3. Phase 2 Planned `pytest` Matrix (Implemented in Phase 2)
+## 3. Phase 2 & Safety-Net `pytest` Results (`tests/test_state_machine.py`)
 
-| ID | Test Case | Status |
-|----|-----------|--------|
-| **T-01** | Normal start from `BOOT` (3 consecutive readings > `RUN_ON_AMPS`) | Planned (Phase 2) |
-| **T-02** | Stop shorter than 30 s recovers silently (no alert) | Planned (Phase 2) |
-| **T-03** | Stop longer than 30 s sends STOPPED alert once with `NORMAL_AMPS_HINT` | Planned (Phase 2) |
-| **T-04** | Reminders every 10 min, capped at 6 maximum | Planned (Phase 2) |
-| **T-05** | Recovery requires 10 s of continuous running before RECOVERED SMS | Planned (Phase 2) |
-| **T-06** | Flapping current around threshold (hysteresis holds, no alert storm) | Planned (Phase 2) |
-| **T-07** | First-run arming (`ARM_ON_FIRST_RUN=True` suppresses alert until first run) | Planned (Phase 2) |
-| **T-08** | Boot grace alert (`"OFF since boot"` after 10 min if never started) | Planned (Phase 2) |
-| **T-09** | Arm/disarm button behaviour (clears timers/counters, re-arming when current already low) | Planned (Phase 2) |
-| **T-10** | Threshold boundary edges (`== RUN_ON_AMPS` and `== RUN_OFF_AMPS`) | Planned (Phase 2) |
-| **T-11** | 30-bit `ticks_ms()` wraparound (`1073741823 -> 0`) via `FakeClock` | Planned (Phase 2) |
-| **T-12** | Worst-case alert delay (~33–35 s with median-of-5 filter lag + 30 s delay) | Planned (Phase 2) |
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **T-00** | `test_boot_online_message_format` | Startup `"Aerator Monitor online. Signal: X. Armed."` | **PASS** |
+| **T-00b** | `test_median_filter_rejects_single_spike_and_resets` | `MedianFilter(5)` rejects single 0 A glitch & resets cleanly | **PASS** |
+| **T-01** | `test_normal_start_requires_three_consecutive_readings` | `BOOT` -> `RUNNING` requires 3 consecutive readings `> RUN_ON_AMPS` | **PASS** |
+| **T-02** | `test_stop_shorter_than_30s_recovers_silently` | 20 s stop enters `STOP_PENDING` then clears silently on resume | **PASS** |
+| **T-03** | `test_stop_longer_than_30s_sends_single_alert_with_normal_hint` | Stop > 30 s sends 1 SMS (<160 ASCII chars) using `NORMAL_AMPS_HINT` | **PASS** |
+| **T-04** | `test_reminders_every_10_min_capped_at_max_6` | Reminders every 10 min, stops after 6 reminders (7 total SMS over 85 min) | **PASS** |
+| **T-05** | `test_recovery_requires_10s_continuous_run` | Interrupted 8 s recovery resets; continuous 10 s run sends `"OK"` SMS | **PASS** |
+| **T-06** | `test_flapping_around_thresholds_holds_hysteresis_no_alert_storm` | Flapping around `RUN_ON_AMPS` or `RUN_OFF_AMPS` triggers zero alert storms | **PASS** |
+| **T-07** | `test_first_run_arming_suppresses_alerts_until_boot_grace` | `ARM_ON_FIRST_RUN=True` suppresses alerts for 9 min while off in `BOOT` | **PASS** |
+| **T-08** | `test_boot_grace_alert_when_off_since_boot` | Fires `"OFF since boot"` alert at `BOOT_GRACE_MINUTES` (10 min) | **PASS** |
+| **T-09a** | `test_disarm_clears_timers_and_reminder_counters_and_suppresses_alerts` | `DISARMED` clears all timers, `reminder_count`, and sends 0 alerts | **PASS** |
+| **T-09b** | `test_rearm_when_current_already_low_enters_boot_no_instant_alert` | Re-arming at 0 A enters `BOOT` (no instant alert); boot grace still protects | **PASS** |
+| **T-10** | `test_threshold_edges_exact_equality_holds_state` | Exact `3.0 A` (`== RUN_ON_AMPS`) and `2.0 A` (`== RUN_OFF_AMPS`) hold state | **PASS** |
+| **T-11** | `test_30bit_tick_wraparound_stop_and_recovery` | `ticks_ms()` rolling past `2^30 -> 0` completes stop & recovery timers accurately | **PASS** |
+| **T-12** | `test_worst_case_alert_delay_bound_about_35s` | Sudden motor stop triggers alert within `30 <= t <= 35` s (33 s observed) | **PASS** |
+| **T-13** | `test_daily_alive_sms_flag` | Daily alive SMS stays OFF by default and fires at 24 h when enabled | **PASS** |
+| **T-14** | `test_config_module_matches_state_machine_settings` | `build_monitor_config(config)` matches `config.py` constants 1-to-1 | **PASS** |
+| **T-15** | `test_full_alert_scenario_using_config_module_values` | Config-driven stop->alert->recover SLA check | **FAIL** (intentional catch: `config.py` currently has `ALERT_DELAY_SECONDS = 60` instead of `30`) |
+
+## 4. Phase 3 Driver Unit Test Results (`tests/test_phase3_drivers.py`)
+
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **P3-01** | `test_rms_math_removes_1650mv_dc_offset_on_50hz_sine_wave` | 50 Hz sine wave + 1650 mV bias gives `82.5 mVrms` / `5.00 A` | **PASS** |
+| **P3-02** | `test_at_response_parsers` | `+CSQ` RSSI & `+CEREG`/`+CREG` status parsing | **PASS** |
+| **P3-03** | `test_modem_notifier_init_and_send_sms_to_two_numbers` | Full AT init sequence + `AT+CMGS` + `0x1A` to 2 numbers | **PASS** |
+| **P3-04** | `test_modem_notifier_retries_3_times_and_resets_on_hang` | 3 SMS retries then `AT+CRESET` recovery | **PASS** |
+| **P3-05** | `test_modem_notifier_experimental_call_behind_flag` | `ATD<num>;` then `ATH` after 15 s when `ENABLE_CALL=True` | **PASS** |
+
+## 5. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
+- Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon
+- Real SIMCom A7670C + Jio 4G SMS delivery, `PWRKEY` timing, and VoLTE `ENABLE_CALL` behavior
+- Physical SCT-013 calibration factor tuning against a handheld clamp meter
+- Physical Telegram Bot HTTPS send via `TelegramNotifier` (if used)

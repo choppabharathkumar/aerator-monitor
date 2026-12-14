@@ -44,19 +44,28 @@ class MonitorConfig:
     @classmethod
     def from_module(cls, cfg) -> "MonitorConfig":
         """Build a MonitorConfig from a loaded `config` module."""
-        return cls(
-            pond_name=cfg.POND_NAME,
-            normal_amps_hint=cfg.NORMAL_AMPS_HINT,
-            run_on_amps=cfg.RUN_ON_AMPS,
-            run_off_amps=cfg.RUN_OFF_AMPS,
-            run_on_consecutive=cfg.RUN_ON_CONSECUTIVE,
-            median_window=cfg.MEDIAN_WINDOW,
-            arm_on_first_run=cfg.ARM_ON_FIRST_RUN,
-            boot_grace_minutes=cfg.BOOT_GRACE_MINUTES,
-            alert_delay_seconds=cfg.ALERT_DELAY_SECONDS,
-            remind_every_minutes=cfg.REMIND_EVERY_MINUTES,
-            max_reminders=cfg.MAX_REMINDERS,
-            recovery_seconds=cfg.RECOVERY_SECONDS,
-            daily_alive_enabled=cfg.DAILY_ALIVE_ENABLED,
-            daily_alive_minutes=cfg.DAILY_ALIVE_MINUTES,
-        )
+        return build_monitor_config(cfg)
+
+
+def build_monitor_config(cfg) -> MonitorConfig:
+    """
+    Build a MonitorConfig from a `config` module object.
+
+    Shared by both `main.py` and `tests/` so config mapping stays identical.
+    """
+    return MonitorConfig(
+        pond_name=cfg.POND_NAME,
+        normal_amps_hint=cfg.NORMAL_AMPS_HINT,
+        run_on_amps=cfg.RUN_ON_AMPS,
+        run_off_amps=cfg.RUN_OFF_AMPS,
+        run_on_consecutive=cfg.RUN_ON_CONSECUTIVE,
+        median_window=cfg.MEDIAN_WINDOW,
+        arm_on_first_run=cfg.ARM_ON_FIRST_RUN,
+        boot_grace_minutes=cfg.BOOT_GRACE_MINUTES,
+        alert_delay_seconds=cfg.ALERT_DELAY_SECONDS,
+        remind_every_minutes=cfg.REMIND_EVERY_MINUTES,
+        max_reminders=cfg.MAX_REMINDERS,
+        recovery_seconds=cfg.RECOVERY_SECONDS,
+        daily_alive_enabled=cfg.DAILY_ALIVE_ENABLED,
+        daily_alive_minutes=cfg.DAILY_ALIVE_MINUTES,
+    )

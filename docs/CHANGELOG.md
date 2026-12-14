@@ -1,5 +1,29 @@
 # Changelog — Aerator Monitor
 
+## [0.3.0] - Phase 3: Real Hardware Drivers, Safety Net, and Full Documentation
+### Added
+- `core/monitor_config.py`: Shared `build_monitor_config(cfg)` helper used by both `main.py` and `tests/`.
+- `core/rms_math.py`: Pure-Python DC-offset removal and RMS-to-Amps math (`compute_ac_rms_mv`, `mv_rms_to_amps`).
+- `device/adc_current_sensor.py`: 5x50Hz-cycle ADC1 (`GPIO34`) sampling driver with MicroPython `ADC.read_uv()` version check, real samples/sec reporting, automatic `@micropython.native` switch below 20 samples/cycle, and `CALIBRATION_MODE`.
+- `device/modem_notifier.py`: Non-blocking SIMCom A7670C UART2 AT-command state machine (`AT`, `ATE0`, `CPIN?`, `CEREG?/CREG?`, `CSQ`, `CMGF=1`, `CMGS` + `0x1A`), 3 retries per SMS, `AT+CRESET`/`PWRKEY` reset on hang, AT serial logging, and experimental `ENABLE_CALL=False`.
+- `device/telegram_notifier.py`: Optional Wi-Fi hotspot Telegram Bot API notifier (`USE_TELEGRAM=False`).
+- `tests/test_phase3_drivers.py`: Unit tests for 50 Hz sine RMS math and mocked UART `ModemNotifier` AT flows, retries, reset, and experimental call.
+
+### Changed
+- `tests/test_state_machine.py`: Added config-module sync test and config-driven full-scenario SLA test.
+- `main.py`: Wired sensor/notifier selection (`USE_SIM_SENSOR`, `USE_MODEM`, `USE_TELEGRAM`), `CALIBRATION_MODE`, and `MODEM_TEST_MODE`.
+- `README.md`, `docs/design.md`, `docs/test-plan.md`: Completed BOM, pin-by-pin wiring, bias circuit, safe lamp/hairdryer bench test, calibration, troubleshooting, 3-phase "clamp ONE phase only" safety section, and test records.
+
+## [0.2.0] - Phase 2: Core Logic, Unit Tests, and Wokwi Wiring
+### Added
+- `core/median_filter.py`: Pure-Python `MedianFilter(5)` for spike rejection with `reset()`.
+- `core/state_machine.py`: Pure-Python `AeratorStateMachine` (`BOOT`, `DISARMED`, `RUNNING`, `STOP_PENDING`, `STOPPED_ALERTED`, `RECOVERY_PENDING`), hysteresis (`RUN_ON_AMPS` x3 vs `RUN_OFF_AMPS`), boot grace, 30 s stop delay, reminders (10 min, max 6), 10 s continuous recovery, `NORMAL_AMPS_HINT` alert formatting (<160 ASCII chars), optional daily alive flag, and `IClock.diff_ms()` wraparound-safe timing.
+- `tests/fakes.py` & `tests/test_state_machine.py`: `pytest` unit tests including 30-bit tick wraparound, ~35 s worst-case alert delay bound, low-current re-arm, and `DISARMED` timer/counter clearing.
+
+### Changed
+- `main.py`: Wired `AeratorStateMachine` with `EspClock`, `SimCurrentSensor`, `SerialNotifier`, `ButtonHandler`, `StatusLed`, and `machine.WDT`.
+- `README.md` & `docs/test-plan.md`: Documented Phase 2 Wokwi behaviour and recorded unit test results.
+
 ## [0.1.0] - Phase 1: Foundation & Simulation (MicroPython)
 ### Added
 - `PLAN.md` updated for MicroPython (`core/` + `device/` split, root entry files, Wokwi, `pytest`, and hardware/MicroPython risks).

@@ -1,14 +1,17 @@
 """
-Aerator Monitor — Root Entry Point (Phase 1: Foundation & Simulation).
+Aerator Monitor — Root Entry Point (Phase 3: Simulation + Real Hardware).
 
-Runs a non-blocking cooperative loop on ESP32 MicroPython using time.ticks_ms()
-and time.ticks_diff(). No time.sleep() is used anywhere in the main logic.
+Supports both Wokwi simulation (USE_SIM_SENSOR=True, USE_MODEM=False) and
+real ESP32 hardware (AdcCurrentSensor + ModemNotifier / optional TelegramNotifier).
+Cooperative non-blocking loop using time.ticks_ms() and time.ticks_diff().
 """
 
 import gc
 import machine
 
 import config
+from core.monitor_config import build_monitor_config
+from core.state_machine import AeratorStateMachine
 from device.button_handler import ButtonHandler
 from device.esp_clock import EspClock
 from device.serial_notifier import SerialNotifier
@@ -16,15 +19,15 @@ from device.sim_current_sensor import SimCurrentSensor
 from device.status_led import StatusLed
 
 
-def _load_alert_numbers():
-    """Load phone numbers from git-ignored secrets.py, or warn & use example."""
+def _load_secrets():
+    """Load secrets module from git-ignored secrets.py, or fall back with a warning."""
     try:
         import secrets
-        return getattr(secrets, "ALERT_NUMBERS", [])
+        return secrets
     except ImportError:
         print("[WARN] secrets.py not found; using secrets_example.py placeholders.")
         import secrets_example
-        return getattr(secrets_example, "ALERT_NUMBERS", [])
+        return secrets_example
 
 
 def _init_watchdog():
@@ -39,12 +42,70 @@ def _init_watchdog():
     return None
 
 
+def _build_sensor():
+    if config.USE_SIM_SENSOR:
+        print("[Sensor] Using SimCurrentSensor (Wokwi pot on GPIO{})".format(config.CURRENT_SENSOR_PIN))
+        return SimCurrentSensor(pin=config.CURRENT_SENSOR_PIN, max_amps=config.SIM_MAX_AMPS)
+
+    from device.adc_current_sensor import AdcCurrentSensor
+    print("[Sensor] Using AdcCurrentSensor (CT clamp on GPIO{})".format(config.CURRENT_SENSOR_PIN))
+    return AdcCurrentSensor(
+        pin=config.CURRENT_SENSOR_PIN,
+        ct_ratio=config.CT_RATIO,
+        burden_ohms=config.BURDEN_OHMS,
+        cal_factor=config.CAL_FACTOR,
+        mains_freq_hz=config.MAINS_FREQ_HZ,
+        cycles=config.ADC_CYCLES,
+        calibration_mode=config.CALIBRATION_MODE,
+    )
+
+
+def _build_notifier(clock: EspClock, secrets_mod):
+    numbers = getattr(secrets_mod, "ALERT_NUMBERS", [])
+    if config.USE_MODEM:
+        from device.modem_notifier import ModemNotifier
+        print("[Notifier] Using ModemNotifier (SIMCom A7670C on UART{})".format(config.MODEM_UART_ID))
+        return ModemNotifier(
+            clock=clock,
+            numbers=numbers,
+            uart_id=config.MODEM_UART_ID,
+            rx_pin=config.MODEM_RX_PIN,
+            tx_pin=config.MODEM_TX_PIN,
+            baud=config.MODEM_BAUD,
+            pwrkey_pin=config.MODEM_PWRKEY_PIN,
+            enable_call=config.ENABLE_CALL,
+            call_ring_seconds=config.CALL_RING_SECONDS,
+        )
+
+    if config.USE_TELEGRAM:
+        from device.telegram_notifier import TelegramNotifier
+        print("[Notifier] Using TelegramNotifier (Wi-Fi hotspot)")
+        return TelegramNotifier(
+            clock=clock,
+            ssid=getattr(secrets_mod, "WIFI_SSID", ""),
+            password=getattr(secrets_mod, "WIFI_PASSWORD", ""),
+            bot_token=getattr(secrets_mod, "TELEGRAM_BOT_TOKEN", ""),
+            chat_id=getattr(secrets_mod, "TELEGRAM_CHAT_ID", ""),
+        )
+
+    print("[Notifier] Using SerialNotifier (mock SMS to Serial)")
+    return SerialNotifier(numbers=numbers)
+
+
 def main() -> None:
-    """Initialize Phase 1 simulated hardware and run the cooperative loop."""
+    """Initialize configured sensor, notifier, and state machine, then loop."""
     clock = EspClock()
-    numbers = _load_alert_numbers()
-    sensor = SimCurrentSensor(pin=config.CURRENT_SENSOR_PIN, max_amps=config.SIM_MAX_AMPS)
-    notifier = SerialNotifier(numbers=numbers)
+    secrets_mod = _load_secrets()
+    sensor = _build_sensor()
+    notifier = _build_notifier(clock, secrets_mod)
+    monitor_cfg = build_monitor_config(config)
+
+    sm = AeratorStateMachine(
+        clock=clock,
+        sensor=sensor,
+        notifier=notifier,
+        cfg=monitor_cfg,
+    )
     button = ButtonHandler(
         pin=config.BUTTON_PIN,
         clock=clock,
@@ -53,18 +114,17 @@ def main() -> None:
     led = StatusLed(pin=config.LED_PIN, clock=clock)
     wdt = _init_watchdog()
 
-    armed = True
-    led.set_mode("ARMED")
+    led.set_mode(sm.state())
 
-    # Amendment 1: Emit standard startup status message
-    boot_msg = "Aerator Monitor online. Signal: {}. Armed.".format(notifier.signal_strength())
-    notifier.send_alert(boot_msg)
-    print("[Phase 1] Simulating CT clamp on GPIO34 (0-{} A). Press GPIO27 button to arm/disarm.".format(
-        config.SIM_MAX_AMPS
-    ))
+    # SerialNotifier is ready immediately; ModemNotifier finishes registration first
+    boot_announced = False
+    if not config.USE_MODEM:
+        sm.emit_boot_online()
+        boot_announced = True
 
     last_sample_ms = clock.now_ms()
     last_ui_ms = clock.now_ms()
+    prev_state = sm.state()
     sample_count = 0
 
     while True:
@@ -77,26 +137,49 @@ def main() -> None:
         if clock.diff_ms(now, last_ui_ms) >= config.UI_POLL_MS:
             last_ui_ms = now
             if button.poll():
-                armed = not armed
-                led.set_mode("ARMED" if armed else "DISARMED")
-                print("[Button] Mode -> {}".format("ARMED" if armed else "DISARMED (maintenance)"))
+                new_state = sm.toggle_arm()
+                led.set_mode(new_state)
+                print("[Button] State -> {}".format(new_state))
+                prev_state = new_state
             led.update()
 
-        # Advance any non-blocking notifier tasks
+        # Advance non-blocking modem / Wi-Fi state machines
         notifier.tick()
 
-        # Measure and print Irms once per SAMPLE_INTERVAL_MS (1000 ms)
+        # Once modem completes SIM/network registration, print boot banner (and send test SMS if enabled)
+        if (not boot_announced) and hasattr(notifier, "is_ready") and notifier.is_ready():
+            boot_announced = True
+            banner = "Aerator Monitor online. Signal: {}. {}.".format(
+                notifier.signal_strength(),
+                "Disarmed" if sm.state() == "DISARMED" else "Armed",
+            )
+            print("[BOOT] {}".format(banner))
+            if config.MODEM_TEST_MODE:
+                print("[MODEM_TEST_MODE] Queuing boot test SMS...")
+                notifier.send_alert(banner)
+
+        # Sample current and step state machine once per SAMPLE_INTERVAL_MS (1000 ms)
         if clock.diff_ms(now, last_sample_ms) >= config.SAMPLE_INTERVAL_MS:
             last_sample_ms = now
-            amps = sensor.read_amps()
-            state_label = "ARMED" if armed else "DISARMED"
-            print("Irms: {:.2f} A | Mode: {} | Pond: {}".format(amps, state_label, config.POND_NAME))
+            cur_state = sm.update()
+            if cur_state != prev_state:
+                print("[State] {} -> {}".format(prev_state, cur_state))
+                led.set_mode(cur_state)
+                prev_state = cur_state
+
+            if not config.CALIBRATION_MODE:
+                print(
+                    "Irms (filtered): {:.2f} A | State: {} | Pond: {}".format(
+                        sm.filtered_amps(),
+                        cur_state,
+                        config.POND_NAME,
+                    )
+                )
 
             sample_count += 1
             if sample_count % 30 == 0:
                 gc.collect()
 
-        # Yield briefly to RTOS idle task without blocking/sleeping
         if hasattr(machine, "idle"):
             machine.idle()
 

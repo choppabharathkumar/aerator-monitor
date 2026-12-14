@@ -3,8 +3,8 @@
 ## 1. Architecture Overview
 
 The firmware is split cleanly into two layers:
-- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `MonitorConfig`, `MedianFilter` (Phase 2), and `AeratorStateMachine` (Phase 2). Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
-- **`device/` (ESP32 Hardware Layer):** Implements `EspClock` (`time.ticks_ms`/`time.ticks_diff`), `SimCurrentSensor` (Wokwi pot on GPIO34), `AdcCurrentSensor` (Phase 3), `SerialNotifier`, `ModemNotifier` (Phase 3), `ButtonHandler` (GPIO27), and `StatusLed` (GPIO2).
+- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `MonitorConfig` (`build_monitor_config`), `MedianFilter`, `rms_math` (`compute_ac_rms_mv`, `mv_rms_to_amps`), and `AeratorStateMachine`. Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
+- **`device/` (ESP32 Hardware Layer):** Implements `EspClock` (`time.ticks_ms`/`time.ticks_diff`), `SimCurrentSensor` (Wokwi pot on GPIO34), `AdcCurrentSensor` (5x50Hz-cycle ADC1 GPIO34 RMS + `@micropython.native` auto-fallback), `SerialNotifier`, `ModemNotifier` (non-blocking A7670C UART2 AT queue + reset), `TelegramNotifier` (optional Wi-Fi fallback), `ButtonHandler` (GPIO27), and `StatusLed` (GPIO2).
 - **Root (`/`):** `boot.py`, `main.py`, `config.py`, `secrets_example.py` (plus git-ignored `secrets.py`), matching the exact ESP32 flash root layout.
 
 ## 2. Pinout Table (ESP32 DevKit V1 — 30-pin)
