@@ -4,9 +4,11 @@ Unit tests for Phase 3 RMS math and ModemNotifier non-blocking AT state machine.
 
 import math
 
+from core.monitor_config import MonitorConfig
 from core.rms_math import compute_ac_rms_mv, mv_rms_to_amps
+from core.state_machine import AeratorStateMachine
 from device.modem_notifier import ModemNotifier, is_network_registered, parse_csq_rssi
-from tests.fakes import FakeClock
+from tests.fakes import FakeClock, FakeSensor
 
 
 class FakeUart:
@@ -110,13 +112,85 @@ def test_modem_notifier_init_and_send_sms_to_two_numbers():
         clock.advance_ms(50)
 
     assert modem.is_busy() is False
+    assert modem.failed_count() == 0
     tx_joined = "".join(uart.tx_history)
-    assert 'AT+CMGS="+919800000001"' in tx_joined
-    assert 'AT+CMGS="+919800000002"' in tx_joined
+    pos1 = tx_joined.find('AT+CMGS="+919800000001"')
+    pos2 = tx_joined.find('AT+CMGS="+919800000002"')
+    assert 0 <= pos1 < pos2
     assert tx_joined.count("ALERT: Aerator STOPPED. Pond1\x1a") == 2
 
 
-def test_modem_notifier_retries_3_times_and_resets_on_hang():
+def test_modem_notifier_no_sim_never_ready_and_resets(capsys):
+    clock = FakeClock()
+    uart = FakeUart()
+
+    def responder(cmd: str) -> str:
+        c = cmd.strip()
+        if c in ("AT", "ATE0"):
+            return "\r\nOK\r\n"
+        if c == "AT+CPIN?":
+            return "\r\n+CME ERROR: SIM not inserted\r\n"
+        return ""
+
+    uart.auto_responder = responder
+    modem = ModemNotifier(clock=clock, numbers=["+919800000001"], pwrkey_pin=-1, uart=uart)
+
+    for _ in range(25):
+        modem.tick()
+        clock.advance_ms(100)
+
+    assert modem.is_ready() is False
+    assert any("AT+CRESET" in t for t in uart.tx_history)
+    out = capsys.readouterr().out
+    assert "SIM check failed" in out
+
+
+def test_modem_notifier_no_network_registration_resets():
+    clock = FakeClock()
+    uart = FakeUart()
+
+    def responder(cmd: str) -> str:
+        c = cmd.strip()
+        if c in ("AT", "ATE0"):
+            return "\r\nOK\r\n"
+        if c == "AT+CPIN?":
+            return "\r\n+CPIN: READY\r\nOK\r\n"
+        if c == "AT+CEREG?;+CREG?":
+            return "\r\n+CEREG: 0,2\r\n+CREG: 0,0\r\nOK\r\n"
+        return ""
+
+    uart.auto_responder = responder
+    modem = ModemNotifier(clock=clock, numbers=["+919800000001"], pwrkey_pin=-1, uart=uart)
+
+    # Registration polls every ~3000 ms and resets after 12 failed attempts
+    for _ in range(60):
+        modem.tick()
+        clock.advance_ms(1000)
+
+    assert modem.is_ready() is False
+    cereg_polls = [t for t in uart.tx_history if "AT+CEREG?" in t]
+    assert len(cereg_polls) >= 12
+    assert any("AT+CRESET" in t for t in uart.tx_history)
+
+
+def test_modem_notifier_no_reply_timeout_retries_and_resets():
+    clock = FakeClock()
+    uart = FakeUart()  # Silent UART: never replies to anything
+
+    modem = ModemNotifier(clock=clock, numbers=["+919800000001"], pwrkey_pin=-1, uart=uart)
+
+    # AT times out after 2000 ms; 5 failed AT attempts trigger AT+CRESET
+    for _ in range(20):
+        modem.tick()
+        clock.advance_ms(1000)
+
+    reset_idx = next(i for i, t in enumerate(uart.tx_history) if "AT+CRESET" in t)
+    at_before_reset = [t for t in uart.tx_history[:reset_idx] if t.strip() == "AT"]
+    assert len(at_before_reset) == 5
+    assert modem.is_ready() is False
+
+
+def test_modem_notifier_error_response_3_retries_gives_up_reports_failure_and_resets(capsys):
     clock = FakeClock()
     uart = FakeUart()
 
@@ -149,7 +223,71 @@ def test_modem_notifier_retries_3_times_and_resets_on_hang():
 
     cmgs_attempts = [t for t in uart.tx_history if t.startswith("AT+CMGS=")]
     assert len(cmgs_attempts) == 3
+    assert modem.failed_count() == 1
     assert any("AT+CRESET" in t for t in uart.tx_history)
+    out = capsys.readouterr().out
+    assert "FAILURE: Giving up SMS to +919800000001 after 3 retries." in out
+
+
+def test_modem_notifier_slow_sms_never_blocks_measurement_loop():
+    clock = FakeClock()
+    uart = FakeUart()
+    sms_sent_at_ms = []
+
+    def responder(cmd: str) -> str:
+        c = cmd.strip()
+        if c in ("AT", "ATE0", "AT+CMGF=1"):
+            return "\r\nOK\r\n"
+        if c == "AT+CPIN?":
+            return "\r\n+CPIN: READY\r\nOK\r\n"
+        if c == "AT+CEREG?;+CREG?":
+            return "\r\n+CEREG: 0,1\r\nOK\r\n"
+        if c == "AT+CSQ":
+            return "\r\n+CSQ: 19,0\r\nOK\r\n"
+        if c.startswith("AT+CMGS="):
+            return "\r\n> "
+        if "\x1a" in cmd:
+            # Delay +CMGS completion intentionally instead of replying right away
+            sms_sent_at_ms.append(clock.now_ms())
+            return ""
+        return ""
+
+    uart.auto_responder = responder
+    modem = ModemNotifier(clock=clock, numbers=["+919800000001"], pwrkey_pin=-1, uart=uart)
+    sensor = FakeSensor(amps=5.5)
+    sm = AeratorStateMachine(clock=clock, sensor=sensor, notifier=modem, cfg=MonitorConfig())
+
+    for _ in range(15):
+        modem.tick()
+        clock.advance_ms(50)
+    assert modem.is_ready() is True
+
+    # Enter RUNNING, then queue a slow SMS
+    for _ in range(5):
+        clock.advance_s(1)
+        sm.update()
+    assert sm.state() == "RUNNING"
+
+    t_before = clock.now_ms()
+    assert modem.send_alert("ALERT: Slow carrier test") is True
+    assert clock.diff_ms(clock.now_ms(), t_before) == 0  # send_alert returns immediately
+
+    # Run 1 Hz measurement loop for 15 seconds while modem waits for slow +CMGS reply
+    samples_taken = 0
+    for sec in range(1, 16):
+        clock.advance_s(1)
+        modem.tick()
+        sm.update()
+        samples_taken += 1
+        if sec < 14:
+            assert modem.is_busy() is True
+        if sec == 14:
+            # Carrier finally confirms SMS at 14s
+            uart.push_rx("\r\n+CMGS: 88\r\nOK\r\n")
+
+    assert samples_taken == 15
+    assert modem.is_busy() is False
+    assert modem.failed_count() == 0
 
 
 def test_modem_notifier_experimental_call_behind_flag():

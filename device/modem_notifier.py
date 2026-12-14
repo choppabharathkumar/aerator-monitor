@@ -107,6 +107,7 @@ class ModemNotifier(INotifier):
         self._queue = []  # Items: {"kind": "sms"|"call", "number": str, "msg": str, "retries": int}
         self._active = None
         self._consecutive_failures = 0
+        self._failed_count = 0
 
         self._state = self._ST_PWRKEY_LOW if self._pwrkey is not None else self._ST_INIT_AT
         self._state_since_ms = self._clock.now_ms()
@@ -128,6 +129,10 @@ class ModemNotifier(INotifier):
     def is_busy(self) -> bool:
         """Return True while actively transferring an SMS or call."""
         return (self._active is not None) or (len(self._queue) > 0)
+
+    def failed_count(self) -> int:
+        """Return total number of queued messages permanently abandoned after retries."""
+        return self._failed_count
 
     def send_alert(self, message: str) -> bool:
         """Enqueue an SMS (and optional experimental ring call) for all configured numbers."""
@@ -249,7 +254,8 @@ class ModemNotifier(INotifier):
             elif "+CPIN: READY" in self._rx_buf:
                 self._init_attempts = 0
                 self._enter(self._ST_INIT_REG)
-            elif "ERROR" in self._rx_buf or elapsed >= 3000:
+            elif "ERROR" in self._rx_buf or "+CPIN: NOT" in self._rx_buf or elapsed >= 3000:
+                print("[MODEM] ERROR: SIM check failed (no SIM or locked).")
                 self._handle_cmd_failure(self._ST_INIT_CPIN)
 
         elif self._state == self._ST_INIT_REG:
@@ -365,7 +371,8 @@ class ModemNotifier(INotifier):
             )
             self._enter(self._ST_WAIT_RETRY)
         else:
-            print("[MODEM] Giving up SMS to {} after {} retries.".format(
+            self._failed_count += 1
+            print("[MODEM] FAILURE: Giving up SMS to {} after {} retries.".format(
                 self._active["number"], self.MAX_RETRIES
             ))
             self._active = None

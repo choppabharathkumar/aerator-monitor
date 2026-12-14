@@ -11,6 +11,7 @@ import machine
 
 import config
 from core.monitor_config import build_monitor_config
+from core.secrets_validator import validate_runtime_secrets
 from core.state_machine import AeratorStateMachine
 from device.button_handler import ButtonHandler
 from device.esp_clock import EspClock
@@ -20,14 +21,25 @@ from device.status_led import StatusLed
 
 
 def _load_secrets():
-    """Load secrets module from git-ignored secrets.py, or fall back with a warning."""
+    """
+    Load secrets module and validate against simulation vs real-hardware mode.
+
+    Returns `(secrets_mod, is_valid)`. In real hardware mode (USE_SIM_SENSOR=False),
+    refuses startup loudly if `secrets.py` is missing or has placeholder numbers.
+    """
+    import secrets_example
+    placeholder_numbers = getattr(secrets_example, "ALERT_NUMBERS", [])
+
     try:
         import secrets
-        return secrets
+        secrets_mod = secrets
     except ImportError:
-        print("[WARN] secrets.py not found; using secrets_example.py placeholders.")
-        import secrets_example
-        return secrets_example
+        secrets_mod = None
+
+    if not validate_runtime_secrets(config.USE_SIM_SENSOR, secrets_mod, placeholder_numbers):
+        return None, False
+
+    return (secrets_mod if secrets_mod is not None else secrets_example), True
 
 
 def _init_watchdog():
@@ -92,10 +104,13 @@ def _build_notifier(clock: EspClock, secrets_mod):
     return SerialNotifier(numbers=numbers)
 
 
-def main() -> None:
+def main() -> bool:
     """Initialize configured sensor, notifier, and state machine, then loop."""
+    secrets_mod, secrets_ok = _load_secrets()
+    if not secrets_ok:
+        return False
+
     clock = EspClock()
-    secrets_mod = _load_secrets()
     sensor = _build_sensor()
     notifier = _build_notifier(clock, secrets_mod)
     monitor_cfg = build_monitor_config(config)
@@ -182,6 +197,7 @@ def main() -> None:
 
         if hasattr(machine, "idle"):
             machine.idle()
+    return True
 
 
 if __name__ == "__main__":

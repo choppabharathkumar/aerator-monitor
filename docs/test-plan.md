@@ -34,17 +34,23 @@
 | **T-12** | `test_worst_case_alert_delay_bound_about_35s` | Sudden motor stop triggers alert within `30 <= t <= 35` s (33 s observed) | **PASS** |
 | **T-13** | `test_daily_alive_sms_flag` | Daily alive SMS stays OFF by default and fires at 24 h when enabled | **PASS** |
 | **T-14** | `test_config_module_matches_state_machine_settings` | `build_monitor_config(config)` matches `config.py` constants 1-to-1 | **PASS** |
-| **T-15** | `test_full_alert_scenario_using_config_module_values` | Config-driven stop->alert->recover SLA check | **FAIL** (intentional catch: `config.py` currently has `ALERT_DELAY_SECONDS = 60` instead of `30`) |
+| **T-15** | `test_full_alert_scenario_using_config_module_values` | Config-driven stop->alert->recover SLA check | **PASS** |
 
-## 4. Phase 3 Driver Unit Test Results (`tests/test_phase3_drivers.py`)
+## 4. Phase 3 Driver & Guard Unit Test Results (`tests/test_phase3_drivers.py`, `tests/test_startup_guard.py`)
 
 | ID | Test Function | Requirement Verified | Result |
 |----|---------------|----------------------|--------|
 | **P3-01** | `test_rms_math_removes_1650mv_dc_offset_on_50hz_sine_wave` | 50 Hz sine wave + 1650 mV bias gives `82.5 mVrms` / `5.00 A` | **PASS** |
 | **P3-02** | `test_at_response_parsers` | `+CSQ` RSSI & `+CEREG`/`+CREG` status parsing | **PASS** |
-| **P3-03** | `test_modem_notifier_init_and_send_sms_to_two_numbers` | Full AT init sequence + `AT+CMGS` + `0x1A` to 2 numbers | **PASS** |
-| **P3-04** | `test_modem_notifier_retries_3_times_and_resets_on_hang` | 3 SMS retries then `AT+CRESET` recovery | **PASS** |
-| **P3-05** | `test_modem_notifier_experimental_call_behind_flag` | `ATD<num>;` then `ATH` after 15 s when `ENABLE_CALL=True` | **PASS** |
+| **P3-03** | `test_modem_notifier_init_and_send_sms_to_two_numbers` | Normal SMS success + sequential queue for 2 phone numbers | **PASS** |
+| **P3-04** | `test_modem_notifier_no_sim_never_ready_and_resets` | No SIM (`+CME ERROR: SIM not inserted`) -> not ready + reset | **PASS** |
+| **P3-05** | `test_modem_notifier_no_network_registration_resets` | No network registration (`0,2` / `0,0`) -> not ready + reset | **PASS** |
+| **P3-06** | `test_modem_notifier_no_reply_timeout_retries_and_resets` | No reply (timeout) -> retries then `AT+CRESET` | **PASS** |
+| **P3-07** | `test_modem_notifier_error_response_3_retries_gives_up_reports_failure_and_resets` | `ERROR` -> 3 retries, `failed_count() == 1`, failure log, modem reset | **PASS** |
+| **P3-08** | `test_modem_notifier_slow_sms_never_blocks_measurement_loop` | 15 s slow carrier reply never blocks 1 Hz sampling loop | **PASS** |
+| **P3-09** | `test_modem_notifier_experimental_call_behind_flag` | `ATD<num>;` then `ATH` after 15 s when `ENABLE_CALL=True` | **PASS** |
+| **P3-10** | `test_main_refuses_to_start_when_sim_false_and_secrets_missing` | Loud `[FATAL ERROR]`, no SMS/notifier started when `USE_SIM_SENSOR=False` & no `secrets.py` | **PASS** |
+| **P3-11** | `test_main_refuses_to_start_when_sim_false_and_secrets_has_placeholders` | Loud `[FATAL ERROR]`, no SMS/notifier started when `secrets.py` has placeholders | **PASS** |
 
 ## 5. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon

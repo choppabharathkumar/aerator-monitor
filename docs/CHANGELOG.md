@@ -3,11 +3,12 @@
 ## [0.3.0] - Phase 3: Real Hardware Drivers, Safety Net, and Full Documentation
 ### Added
 - `core/monitor_config.py`: Shared `build_monitor_config(cfg)` helper used by both `main.py` and `tests/`.
+- `core/secrets_validator.py`: Pure-Python `validate_runtime_secrets()` refusing real-hardware startup if `secrets.py` is missing or contains placeholder numbers.
 - `core/rms_math.py`: Pure-Python DC-offset removal and RMS-to-Amps math (`compute_ac_rms_mv`, `mv_rms_to_amps`).
 - `device/adc_current_sensor.py`: 5x50Hz-cycle ADC1 (`GPIO34`) sampling driver with MicroPython `ADC.read_uv()` version check, real samples/sec reporting, automatic `@micropython.native` switch below 20 samples/cycle, and `CALIBRATION_MODE`.
-- `device/modem_notifier.py`: Non-blocking SIMCom A7670C UART2 AT-command state machine (`AT`, `ATE0`, `CPIN?`, `CEREG?/CREG?`, `CSQ`, `CMGF=1`, `CMGS` + `0x1A`), 3 retries per SMS, `AT+CRESET`/`PWRKEY` reset on hang, AT serial logging, and experimental `ENABLE_CALL=False`.
+- `device/modem_notifier.py`: Non-blocking SIMCom A7670C UART2 AT-command state machine (`AT`, `ATE0`, `CPIN?`, `CEREG?/CREG?`, `CSQ`, `CMGF=1`, `CMGS` + `0x1A`), 3 retries per SMS, `failed_count()` reporting, `AT+CRESET`/`PWRKEY` reset on hang, AT serial logging, and experimental `ENABLE_CALL=False`.
 - `device/telegram_notifier.py`: Optional Wi-Fi hotspot Telegram Bot API notifier (`USE_TELEGRAM=False`).
-- `tests/test_phase3_drivers.py`: Unit tests for 50 Hz sine RMS math and mocked UART `ModemNotifier` AT flows, retries, reset, and experimental call.
+- `tests/test_phase3_drivers.py` & `tests/test_startup_guard.py`: Unit tests for 50 Hz RMS math, all mocked UART `ModemNotifier` cases (normal SMS, no SIM, no registration, timeout, ERROR, 3 retries + failure report, modem reset, 2-number queue, non-blocking slow SMS, experimental call), and `main.py` startup refusal guard.
 
 ### Changed
 - `tests/test_state_machine.py`: Added config-module sync test and config-driven full-scenario SLA test.
