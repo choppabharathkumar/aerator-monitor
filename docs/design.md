@@ -1,0 +1,98 @@
+# Design — Aerator Monitor (MicroPython)
+
+## 1. Architecture Overview
+
+The firmware is split cleanly into two layers:
+- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `MonitorConfig`, `MedianFilter` (Phase 2), and `AeratorStateMachine` (Phase 2). Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
+- **`device/` (ESP32 Hardware Layer):** Implements `EspClock` (`time.ticks_ms`/`time.ticks_diff`), `SimCurrentSensor` (Wokwi pot on GPIO34), `AdcCurrentSensor` (Phase 3), `SerialNotifier`, `ModemNotifier` (Phase 3), `ButtonHandler` (GPIO27), and `StatusLed` (GPIO2).
+- **Root (`/`):** `boot.py`, `main.py`, `config.py`, `secrets_example.py` (plus git-ignored `secrets.py`), matching the exact ESP32 flash root layout.
+
+## 2. Pinout Table (ESP32 DevKit V1 — 30-pin)
+
+| Signal | ESP32 Pin | Direction / Type | Notes |
+|--------|-----------|------------------|-------|
+| CT Clamp / Potentiometer | `GPIO34` | Analog Input (`ADC1_CH6`) | Input-only ADC1 pin; `ATTN_11DB` (0–3.3 V). Never use ADC2. |
+| Arm / Disarm Button | `GPIO27` | Digital Input (`PULL_UP`) | Active-low momentary switch to GND. |
+| Status LED | `GPIO2` | Digital Output | Onboard LED (and external LED + 220 Ω resistor in Wokwi). |
+| A7670C Modem RX2 | `GPIO16` | UART2 RX | Connect to Modem `TX`. |
+| A7670C Modem TX2 | `GPIO17` | UART2 TX | Connect to Modem `RX`. |
+| A7670C `PWRKEY` | `GPIO4` | Digital Output (Optional) | Set `MODEM_PWRKEY_PIN = -1` in `config.py` if board auto-boots. |
+
+## 3. Timekeeping & `ticks_diff()` Validity Limit
+
+On 32-bit ESP32 MicroPython, `time.ticks_ms()` is a 30-bit unsigned counter wrapping at $2^{30}$ ms ($\approx 12.42$ days). `time.ticks_diff(new_ms, old_ms)` returns a signed value in $[-2^{29}, +2^{29}-1]$ ms ($\approx \pm 6.21$ days).
+- **Rule:** `ticks_diff()` is **only valid for intervals shorter than ~6 days**.
+- Every timer in this project (`20 ms` UI poll, `1000 ms` sample interval, `10 s` recovery, `30 s` alert delay, `10 min` boot grace, `10 min` reminder, `24 h` optional daily alive) is **far below 6 days** (max 1 day = 24 hours).
+
+## 4. State Diagram (Text)
+
+```text
+                    +------------------------------------------+
+                    |                 DISARMED                 |
+                    |  (All timers & counters cleared;         |
+                    |   no alerts sent; LED slow blink 1 Hz)   |
+                    +-----+------------------------------+-----+
+                          ^                              |
+        Button press      |                              | Button press (re-arm)
+     (from ANY armed      |                              | -> resets boot timer &
+          state)          |                              |    filters/counters
+                          |                              v
++-------------------------+------------------------------+-------------------------+
+|                                      BOOT                                        |
+|  (Wait for 1st confirmed run if ARM_ON_FIRST_RUN=True;                           |
+|   if still not running after BOOT_GRACE_MINUTES -> send "OFF since boot" alert)  |
++-------------------+---------------------------------------------+----------------+
+                    |                                             |
+   3 consecutive    |                                             | Boot grace
+   > RUN_ON_AMPS    |                                             | expired (still off)
+                    v                                             v
+            +-------+--------+      < RUN_OFF_AMPS      +---------+--------+
+            |    RUNNING     +------------------------->|   STOP_PENDING   |
+            | (LED heartbeat)|                          | (Wait ALERT_DELAY|
+            +-------+--------+                          |  30s; silent if  |
+                    ^        <--------------------------+  >= RUN_OFF_AMPS |
+                    |           recovers before 30s     +---------+--------+
+                    |                                             |
+   Continuous run   |                                             | >= 30s stopped
+   >= RECOVERY_SECS |                                             | -> send STOPPED SMS
+      (10s) ->      |                                             v
+   send OK SMS      |                                   +---------+--------+
+            +-------+----------+   > RUN_ON_AMPS (x3)   | STOPPED_ALERTED  |
+            | RECOVERY_PENDING |<-----------------------+ (Resend reminder |
+            | (Reset to        |                        |  every 10 min,   |
+            |  STOPPED_ALERTED |----------------------->|  max 6 times)    |
+            |  if < RUN_OFF)   |   < RUN_OFF_AMPS       +------------------+
+            +------------------+
+```
+
+## 5. Full State Transition Table
+
+*Note on hysteresis:* `filtered_amps` is the median of the last `MEDIAN_WINDOW` (5) readings.
+- **Run condition:** `filtered_amps > RUN_ON_AMPS` for `RUN_ON_CONSECUTIVE` (3) consecutive 1 s samples.
+- **Stop condition:** `filtered_amps < RUN_OFF_AMPS` (where `RUN_OFF_AMPS < RUN_ON_AMPS`).
+- **Deadband / Threshold edge:** Values `RUN_OFF_AMPS <= filtered_amps <= RUN_ON_AMPS` (including exact equality with either threshold) hold the current run/stop status and reset `consecutive_run_count` if `<= RUN_ON_AMPS`.
+
+| Current State | Event / Condition | Next State | Action & Timer / Counter Effects |
+|---------------|-------------------|------------|----------------------------------|
+| *(Power On)* | Startup complete | `BOOT` | `boot_since_ms = now`; clear `stop_since_ms`, `recovery_since_ms`, `last_reminder_ms`, `reminder_count = 0`, `consecutive_run_count = 0`. Emit `"Aerator Monitor online. Signal: X. Armed."`. |
+| `BOOT` | `filtered_amps > RUN_ON_AMPS` for 3 consecutive samples | `RUNNING` | `consecutive_run_count = 0` (or latched); clear `boot_since_ms`. Normal monitoring active. |
+| `BOOT` | `ARM_ON_FIRST_RUN == False` and `filtered_amps < RUN_OFF_AMPS` | `STOP_PENDING` | `stop_since_ms = now`; `consecutive_run_count = 0`. |
+| `BOOT` | `ARM_ON_FIRST_RUN == True` and `diff_ms(now, boot_since_ms) >= BOOT_GRACE_MINUTES * 60_000` (and still not running) | `STOPPED_ALERTED` | `outage_since_ms = boot_since_ms`; `last_reminder_ms = now`; `reminder_count = 0`; send `"OFF since boot"` alert SMS. |
+| `BOOT` | Button short press | `DISARMED` | **Clear all timers & counters** (`stop_since_ms = None`, `recovery_since_ms = None`, `last_reminder_ms = None`, `outage_since_ms = None`, `reminder_count = 0`, `consecutive_run_count = 0`). |
+| `RUNNING` | `filtered_amps < RUN_OFF_AMPS` | `STOP_PENDING` | `stop_since_ms = now`; `consecutive_run_count = 0`. |
+| `RUNNING` | `DAILY_ALIVE_ENABLED` and `24h` elapsed | `RUNNING` | Reset `last_alive_ms = now`; send daily alive SMS. |
+| `RUNNING` | Button short press | `DISARMED` | Clear all timers & counters (see `DISARMED` entry action above). |
+| `STOP_PENDING` | `filtered_amps > RUN_ON_AMPS` for 3 consecutive samples (before `ALERT_DELAY_SECONDS`) | `RUNNING` | Cancel silently: clear `stop_since_ms = None`; no SMS sent. |
+| `STOP_PENDING` | `filtered_amps < RUN_OFF_AMPS` and `diff_ms(now, stop_since_ms) >= ALERT_DELAY_SECONDS * 1000` | `STOPPED_ALERTED` | `outage_since_ms = stop_since_ms`; `last_reminder_ms = now`; `reminder_count = 0`; send STOPPED alert SMS (`NORMAL_AMPS_HINT`). |
+| `STOP_PENDING` | Button short press | `DISARMED` | Clear all timers & counters; cancel pending stop without alerting. |
+| `STOPPED_ALERTED` | `diff_ms(now, last_reminder_ms) >= REMIND_EVERY_MINUTES * 60_000` and `reminder_count < MAX_REMINDERS` | `STOPPED_ALERTED` | `last_reminder_ms = now`; `reminder_count += 1`; send reminder SMS. |
+| `STOPPED_ALERTED` | `filtered_amps > RUN_ON_AMPS` for 3 consecutive samples | `RECOVERY_PENDING` | `recovery_since_ms = now`. |
+| `STOPPED_ALERTED` | Button short press | `DISARMED` | Clear all timers & counters (including `reminder_count = 0` and `outage_since_ms = None`). |
+| `RECOVERY_PENDING` | `filtered_amps < RUN_OFF_AMPS` | `STOPPED_ALERTED` | Clear `recovery_since_ms = None`; `consecutive_run_count = 0` (must restart 10 s recovery window). |
+| `RECOVERY_PENDING` | `diff_ms(now, recovery_since_ms) >= RECOVERY_SECONDS * 1000` (while not stopped) | `RUNNING` | Send RECOVERED `"OK"` SMS (reporting outage duration from `outage_since_ms`); clear `stop_since_ms`, `recovery_since_ms`, `last_reminder_ms`, `outage_since_ms`, `reminder_count = 0`. |
+| `RECOVERY_PENDING` | Button short press | `DISARMED` | Clear all timers & counters; no recovery SMS sent. |
+| `DISARMED` | Any current reading (`0 A` or `10 A`) or timer tick | `DISARMED` | Do nothing: all timers/counters stay cleared; **zero alerts** sent. |
+| `DISARMED` | Button short press (**re-arm**, including when current is already low) | `BOOT` | Reset `boot_since_ms = now`, clear filter history (`MedianFilter.reset()`), ensure all stop/recovery/reminder counters & timers are `0`/`None`. If current is already low and `ARM_ON_FIRST_RUN == True`, stays in `BOOT` (no instant false alert) until first run or `BOOT_GRACE_MINUTES` expires. |
+
+### Why `DISARMED` Clears Timers & Counters and Re-Arms into `BOOT`
+Clearing all timers and counters on `DISARMED` guarantees no stale outage timestamps, partial 30 s timers, or reminder counts carry over after maintenance. Re-arming into `BOOT` ensures that if the technician re-arms the box *before* switching the aerator back on (current already low), the device does not fire an immediate nuisance alert—yet if they forget to switch the aerator on, the `BOOT_GRACE_MINUTES` (10 min) timer catches it safely.

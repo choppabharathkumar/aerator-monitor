@@ -1,0 +1,11 @@
+[wokwi]
+version = 1
+# For VS Code Wokwi + MicroPython:
+# 1. Download the official ESP32 MicroPython .bin from https://micropython.org/download/ESP32_GENERIC/
+#    and save it locally (e.g. as firmware/ESP32_GENERIC.bin), OR set firmware = "path/to/ESP32_GENERIC.bin".
+# 2. Uncomment the lines below if running local Wokwi VS Code + mpremote upload:
+# firmware = "firmware/ESP32_GENERIC.bin"
+# rfc2217ServerPort = 4000
+#
+# Beginner-friendly alternative (zero local setup): use Wokwi Web (https://wokwi.com/projects/new/micropython-esp32)
+# as explained in README.md.
