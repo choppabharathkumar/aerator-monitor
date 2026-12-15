@@ -3,20 +3,29 @@
 ## 1. Architecture Overview
 
 The firmware is split cleanly into two layers:
-- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `MonitorConfig` (`build_monitor_config`), `MedianFilter`, `rms_math` (`compute_ac_rms_mv`, `mv_rms_to_amps`), and `AeratorStateMachine`. Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
-- **`device/` (ESP32 Hardware Layer):** Implements `EspClock` (`time.ticks_ms`/`time.ticks_diff`), `SimCurrentSensor` (Wokwi pot on GPIO34), `AdcCurrentSensor` (5x50Hz-cycle ADC1 GPIO34 RMS + `@micropython.native` auto-fallback), `SerialNotifier`, `ModemNotifier` (non-blocking A7670C UART2 AT queue + reset), `TelegramNotifier` (optional Wi-Fi fallback), `ButtonHandler` (GPIO27), and `StatusLed` (GPIO2).
+- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `MonitorConfig` (`build_monitor_config`), `MedianFilter`, `rms_math`, `secrets_validator`, `AeratorStateMachine`, `AlertBatcher`, and `MultiChannelMonitor`. Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
+- **`device/` (ESP32 Hardware Layer):** Implements `EspClock`, `SimCurrentSensor`, `AdcCurrentSensor` (5x50Hz-cycle ADC1 RMS + `@micropython.native` auto-fallback + shared 12 KB sample buffer), `SerialNotifier`, `ModemNotifier` (non-blocking A7670C UART2 AT queue + reset), `TelegramNotifier`, `ButtonHandler`, and `StatusLed`.
 - **Root (`/`):** `boot.py`, `main.py`, `config.py`, `secrets_example.py` (plus git-ignored `secrets.py`), matching the exact ESP32 flash root layout.
 
 ## 2. Pinout Table (ESP32 DevKit V1 — 30-pin)
 
 | Signal | ESP32 Pin | Direction / Type | Notes |
 |--------|-----------|------------------|-------|
-| CT Clamp / Potentiometer | `GPIO34` | Analog Input (`ADC1_CH6`) | Input-only ADC1 pin; `ATTN_11DB` (0–3.3 V). Never use ADC2. |
-| Arm / Disarm Button | `GPIO27` | Digital Input (`PULL_UP`) | Active-low momentary switch to GND. |
-| Status LED | `GPIO2` | Digital Output | Onboard LED (and external LED + 220 Ω resistor in Wokwi). |
+| A1 CT Clamp / Potentiometer | `GPIO34` | Analog Input (`ADC1_CH6`) | Input-only ADC1 pin; `ATTN_11DB` (0–3.3 V). Never use ADC2. |
+| A2 CT Clamp / Potentiometer | `GPIO35` | Analog Input (`ADC1_CH7`) | Input-only ADC1 pin. |
+| A3 CT Clamp / Potentiometer | `GPIO32` | Analog Input (`ADC1_CH4`) | ADC1 pin. |
+| A4 CT Clamp / Potentiometer | `GPIO33` | Analog Input (`ADC1_CH5`) | ADC1 pin. |
+| Arm / Disarm Button (Shared) | `GPIO27` | Digital Input (`PULL_UP`) | Active-low momentary switch to GND; toggles all channels. |
+| Status LED (Shared) | `GPIO2` | Digital Output | Onboard LED (highest-priority state across channels). |
 | A7670C Modem RX2 | `GPIO16` | UART2 RX | Connect to Modem `TX`. |
 | A7670C Modem TX2 | `GPIO17` | UART2 TX | Connect to Modem `RX`. |
 | A7670C `PWRKEY` | `GPIO4` | Digital Output (Optional) | Set `MODEM_PWRKEY_PIN = -1` in `config.py` if board auto-boots. |
+
+### 2.1 Multi-Channel Alert Grouping, Mixed Events & Intentionally-Off Aerators
+- **Grouping Window (`GROUP_WINDOW_SECONDS = 5`):** Simultaneous or near-simultaneous alerts/recoveries/reminders within 5 s combine into one SMS (`"ALERT: Aerators 1,2,3,4 STOPPED. Pond1"`). Worst-case alert latency is ~33 s (1 s cadence + 3 s median-of-5 + 30 s `ALERT_DELAY_SECONDS`) + 5 s `GROUP_WINDOW_SECONDS` = **~38 s** (<= 40 s).
+- **Mixed Events Rule:** If distinct event kinds (e.g. `STOPPED` + `RECOVERED`) arrive in one 5 s window, `AlertBatcher` combines them into **one** SMS if `len(combined) <= 160` ASCII chars; otherwise it sends **separate** SMS messages (never truncating silently).
+- **Intentionally Off at Boot (`alert_if_off_at_boot = False`):** Standby channels remain quietly in `BOOT` past `BOOT_GRACE_MINUTES` (no `"OFF since boot"` alert) and arm automatically to `RUNNING` once started.
+- **Sensor Fault Isolation:** Read errors or invalid samples on one channel emit **one** `"ALERT: Sensor problem on Aerator N. Pond1"` SMS without affecting other channels.
 
 ## 3. Timekeeping & `ticks_diff()` Validity Limit
 

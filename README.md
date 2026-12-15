@@ -22,11 +22,11 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 | 1 | **ESP32 DevKit V1 (30-pin)** | Main controller running MicroPython |
 | 1 | **SIMCom A7670C 4G LTE Breakout** (with antenna) | 4G Cat-1 modem for Jio SIM SMS (2G SIM800L will NOT work on Jio) |
 | 1 | **Active Jio 4G SIM** | Micro/Nano SIM matching your A7670C slot, SMS balance/pack active |
-| 1 | **SCT-013 CT Clamp** (e.g. SCT-013-000 100A:50mA or SCT-013-030 30A:1V) | Non-invasive AC motor current sensor |
-| 1 | **Burden Resistor** (e.g. `33 Ω` 0.5 W for SCT-013-000) | Converts CT current to voltage (omit if using voltage-output SCT-013-030) |
-| 2 | **10 kΩ resistors** (1% metal film) | Voltage divider creating ~1.65 V DC midpoint bias from `3.3 V` |
-| 1 | **10 µF electrolytic (or ceramic) capacitor** | Smooths the 1.65 V midpoint bias to `GND` |
-| 1 | **3.5 mm TRS jack breakout** (or jumper leads) | Connects SCT-013 plug cleanly to breadboard |
+| 1–4 | **SCT-013 CT Clamp** (e.g. SCT-013-000 100A:50mA or SCT-013-030 30A:1V) | Up to 4 aerator channels (`A1`–`A4`); disable unused channels in `config.py` |
+| 1–4 | **Burden Resistor** (e.g. `33 Ω` 0.5 W per SCT-013-000) | **Separate burden resistor across each CT's own leads** (omit for SCT-013-030) |
+| 2 | **2.2 kΩ resistors** (1% metal film) | Stiff voltage divider creating one shared ~1.65 V DC midpoint bias from `3.3 V` |
+| 1 | **47 µF electrolytic capacitor** | Smooths the shared 1.65 V midpoint bias to `GND` (prevents channel cross-talk) |
+| 1–4 | **3.5 mm TRS jack breakouts** (or jumper leads) | Connects each SCT-013 plug cleanly to breadboard |
 | 1 | **Dedicated 5 V ≥ 2 A DC PSU** + **470–1000 µF cap** | Powers A7670C (modems pull 1–2 A TX spikes; do NOT power from ESP32 USB/3.3 V) |
 | 1 | **5 V USB power adapter** (for ESP32) | Stable indoor panel supply |
 | 1 | **Momentary push button** | Arm / Disarm maintenance toggle (`GPIO27`) |
@@ -34,30 +34,34 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 
 ---
 
-## 2. Pin-by-Pin Wiring Table
+## 2. 4-Channel Pin-by-Pin Wiring Table
 
 | From | To (ESP32 DevKit V1) | Notes |
 |------|----------------------|-------|
-| **CT Bias Midpoint (1.65 V + CT lead 1)** | `GPIO34` (`ADC1_CH6`) | Input-only ADC1 pin. **NEVER use ADC2** (conflicts with Wi-Fi). |
-| **CT Lead 2** | 1.65 V midpoint (`10 kΩ` to `3.3 V` + `10 kΩ` to `GND` + `10 µF` to `GND`) | With `33 Ω` burden resistor connected **across CT Lead 1 & Lead 2** (for SCT-013-000). |
-| **Push Button** | `GPIO27` and `GND` | Internal `PULL_UP` enabled; active LOW on press. |
-| **Status LED** | `GPIO2` (onboard LED) | Optional external LED + `220 Ω` resistor to `GND`. |
+| **A1 CT Lead 2** (Lead 1 -> shared 1.65 V) | `GPIO34` (`ADC1_CH6`) | Input-only ADC1 pin. **NEVER use ADC2** (conflicts with Wi-Fi). |
+| **A2 CT Lead 2** (Lead 1 -> shared 1.65 V) | `GPIO35` (`ADC1_CH7`) | Input-only ADC1 pin. |
+| **A3 CT Lead 2** (Lead 1 -> shared 1.65 V) | `GPIO32` (`ADC1_CH4`) | ADC1 pin. |
+| **A4 CT Lead 2** (Lead 1 -> shared 1.65 V) | `GPIO33` (`ADC1_CH5`) | ADC1 pin. |
+| **Shared 1.65 V Midpoint** | `3.3 V` via `2.2 kΩ` & `GND` via `2.2 kΩ` + `47 µF` | One shared stiff bias rail feeding Lead 1 of all active CTs. |
+| **Push Button (Shared)** | `GPIO27` and `GND` | Internal `PULL_UP` enabled; disarms/re-arms all 4 channels together. |
+| **Status LED (Shared)** | `GPIO2` (onboard LED) | Shows highest-priority state across all active channels. |
 | **A7670C `TXD`** | `GPIO16` (`RX2`) | UART2 RX. (Ensure A7670C I/O logic level is 3.3 V compatible.) |
 | **A7670C `RXD`** | `GPIO17` (`TX2`) | UART2 TX. |
 | **A7670C `PWRKEY`** | `GPIO4` (optional) | Set `MODEM_PWRKEY_PIN = -1` in `config.py` if your board auto-boots. |
 | **A7670C `VCC` / `5V`** | **Dedicated 5 V ≥ 2 A PSU `+`** | **Do NOT connect to ESP32 3V3!** |
 | **A7670C `GND` + PSU `GND`** | **ESP32 `GND`** | All grounds MUST be tied together. |
 
-### SCT-013 Bias Circuit (for `GPIO34`)
+### Shared 1.65 V Bias + Per-CT Burden Circuit (4 Channels)
 ```text
-   3.3V ──[10 kΩ]──┬──[10 kΩ]── GND
-                   │
-                   ├──[10 µF]── GND   (1.65 V DC midpoint)
-                   │
-            CT Lead 1
-                   ├──[33 Ω burden]*── CT Lead 2 ──── GPIO34 (ADC1)
+   3.3V ──[2.2 kΩ]──┬──[2.2 kΩ]── GND
+                    ├──[47 µF]─── GND   (shared stiff 1.65 V bias rail)
+                    │
+                    ├── CT1 Lead 1 ──[33 Ω burden]*── CT1 Lead 2 ── GPIO34 (A1)
+                    ├── CT2 Lead 1 ──[33 Ω burden]*── CT2 Lead 2 ── GPIO35 (A2)
+                    ├── CT3 Lead 1 ──[33 Ω burden]*── CT3 Lead 2 ── GPIO32 (A3)
+                    └── CT4 Lead 1 ──[33 Ω burden]*── CT4 Lead 2 ── GPIO33 (A4)
 ```
-*\*Skip the external 33 Ω burden resistor if your SCT-013 already has a voltage rating like `30A / 1V` (`SCT-013-030`) and set `BURDEN_OHMS = 1.0`, `CT_RATIO = 30.0` in `config.py`.*
+*\*Use a separate burden resistor across each CT's own leads for current-output CTs (SCT-013-000). Skip the external 33 Ω resistor for voltage-output models like `SCT-013-030` (`BURDEN_OHMS = 1.0`, `CT_RATIO = 30.0`).*
 
 ---
 
@@ -75,10 +79,10 @@ Copy-Item secrets_example.py secrets.py
 
 ## 4. How to Run in Wokwi Simulator
 
-### Option A: Wokwi Web (Easiest — Zero Local Install)
-1. Open [https://wokwi.com/projects/new/micropython-esp32](https://wokwi.com/projects/new/micropython-esp32).
-2. Replace `diagram.json` with this repo's `diagram.json`.
-3. Create/upload root files (`boot.py`, `main.py`, `config.py`, `secrets_example.py`) plus `core/` and `device/` keeping the same folder layout.
+### Option A: Wokwi Web (Easiest — Flat File Upload)
+1. Run `py build_wokwi_flat.py` so `wokwi_flat/` contains all 21 flattened top-level files (Wokwi Web rejects `/` in filenames).
+2. Open [https://wokwi.com/projects/new/micropython-esp32](https://wokwi.com/projects/new/micropython-esp32).
+3. Replace `diagram.json` with `wokwi_flat/diagram.json` and upload all `.py` files from `wokwi_flat/` at the top level.
 4. Ensure `USE_SIM_SENSOR = True` and `USE_MODEM = False` in `config.py`, then press **Play**.
 
 ### Option B: Wokwi VS Code Extension + `mpremote`
@@ -91,12 +95,13 @@ Copy-Item secrets_example.py secrets.py
    py -m mpremote connect port:rfc2217://localhost:4000 reset
    ```
 
-### What You Should See in Wokwi
+### What You Should See in Wokwi (4 Pots: A1–A4)
 - Boot banner: `[SMS -> ...] Aerator Monitor online. Signal: N/A. Armed.`
-- Turn the pot above `3.0 A` (`5.5 A`) for ~5 s -> `[State] BOOT -> RUNNING` (steady LED heartbeat).
-- Turn the pot to `0 A` and hold past `ALERT_DELAY_SECONDS` -> prints `ALERT: Aerator STOPPED...` (fast LED blink).
-- Turn the pot back to `5.5 A` for `10 s` -> prints `OK: Aerator RUNNING again...`.
-- Press the yellow button (`GPIO27`) to toggle `DISARMED` (1 Hz slow blink, zero alerts).
+- Every 1 s: `A1: 5.5A (RUN) | A2: 5.5A (RUN) | A3: 5.5A (RUN) | A4: 5.5A (RUN) | Pond: Pond1`
+- Turn **1 pot** (`A2`) to `0 A` for 30 s + `5 s` grouping window (~38 s total) -> prints `ALERT: Aerator 2 STOPPED. Current 0.0A (normal 5-6A). Off for 30s. Pond1`.
+- Turn **all 4 pots** to `0 A` together -> after ~38 s prints **ONE** grouped SMS: `ALERT: Aerators 1,2,3,4 STOPPED. Pond1`.
+- Turn pots back above `3.0 A` for 10 s + `5 s` grouping -> prints `OK: Aerators 1,2,3,4 RUNNING again. Pond1`.
+- Press the yellow button (`GPIO27`) to toggle `DISARMED` across all 4 channels (1 Hz slow LED blink, pending batches cleared, zero alerts).
 
 ---
 
@@ -159,10 +164,11 @@ py -m mpremote connect COM3 repl
 5. Compare `Irms` with a handheld clamp meter on the same line splitter loop and adjust `CAL_FACTOR = clamp_meter_amps / esp32_irms`.
 6. Once calibrated, set `CALIBRATION_MODE = False`.
 
-### Configuring Motor Thresholds (Catching Broken Belt/Gearbox)
-1. Measure **normal loaded aerator current** with your clamp meter (e.g., `5.5 A`) and update `NORMAL_AMPS_HINT = "5-6A"`.
-2. Measure **unloaded motor current** (belt disconnected or paddles out of water, e.g., `1.8 A`).
-3. Set `RUN_OFF_AMPS` safely **above** the unloaded current (e.g., `2.5 A`) and `RUN_ON_AMPS` slightly higher (e.g., `3.5 A`). That way if a belt snaps and the motor keeps spinning unloaded at `1.8 A`, the monitor still triggers a STOPPED alert!
+### Configuring Motor Thresholds & Intentionally-Off Aerators (`config.py`)
+1. Measure **normal loaded aerator current** on each motor feeder with your clamp meter (e.g., `5.5 A`) and set `normal_amps_hint`, `run_on_amps`, `run_off_amps`, and `cal_factor` per channel in `CHANNELS`.
+2. Measure **unloaded motor current** (belt disconnected or paddles out of water, e.g., `1.8 A`) and set `run_off_amps` safely **above** unloaded current so a broken belt still alerts.
+3. **Unused channels:** Set `"enabled": False` in `CHANNELS`.
+4. **Intentionally off aerator at boot:** Set `"alert_if_off_at_boot": False` for any standby aerator. It stays silently in `BOOT` (no `"OFF since boot"` alert), automatically arms into `RUNNING` as soon as you switch it on, and alerts normally if it later stops.
 
 ### Testing the Jio 4G Modem (`MODEM_TEST_MODE`)
 1. Insert an active Jio SIM (PIN unlocked, SMS plan active) into the A7670C with antenna attached and 5 V ≥ 2 A PSU connected.
@@ -189,8 +195,8 @@ py -m mpremote connect COM3 repl
 ## 10. ELECTRICAL SAFETY (MUST READ BEFORE PANEL WORK)
 
 > **DANGER — LETHAL MAINS VOLTAGE (230 V / 415 V AC):**
-> - **Clamp ONE phase wire only!** A normal 2-core cable **cannot** be clamped because the opposing Live and Neutral currents cancel out to ~0 A. On single-phase motors, clamp **Live (L) only**. On **3-phase motors**, clamp **ONE phase wire (R, Y, or B) only**—never clamp all 3 phases together, and match your thresholds to single-phase motor current.
+> - **Clamp ONE phase wire of each motor feeder only!** Never clamp multiple feeders together, never clamp all 3 phases together, and never clamp a normal 2-core cable (opposing Live and Neutral currents cancel out to ~0 A).
 > - **Use a commercial line splitter cord for desk testing**—**NEVER cut or strip a mains cord yourself** and never touch bare live conductors. The SCT-013 clips around existing *insulated* single-core wire.
 > - **Switch OFF the main isolator/MCB** and verify zero voltage with a tester/multimeter before opening or mounting anything inside the starter panel.
 > - Keep the ESP32, modem, and low-voltage breadboard/PCB inside a dry insulated enclosure away from water splash and exposed contactor terminals.
-> - **Get a qualified electrician** to build any test adapter or install the CT clamp inside your pond starter panel.
+> - **Get a qualified electrician** to build any test adapter or install the 4 CT clamps inside your pond starter panel.

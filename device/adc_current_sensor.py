@@ -68,6 +68,8 @@ class AdcCurrentSensor(ICurrentSensor):
         mains_freq_hz: int = 50,
         cycles: int = 5,
         calibration_mode: bool = False,
+        shared_buf=None,
+        channel_name: str = "",
     ) -> None:
         self._ct_ratio = float(ct_ratio)
         self._burden_ohms = float(burden_ohms)
@@ -75,6 +77,7 @@ class AdcCurrentSensor(ICurrentSensor):
         self._mains_freq_hz = int(mains_freq_hz)
         self._cycles = int(cycles)
         self._calibration_mode = bool(calibration_mode)
+        self._channel_name = channel_name
 
         self._window_us = int((1000000.0 / self._mains_freq_hz) * self._cycles)
         self._adc = ADC(Pin(pin))
@@ -83,7 +86,8 @@ class AdcCurrentSensor(ICurrentSensor):
 
         self._has_read_uv = hasattr(self._adc, "read_uv")
         self._has_read_u16 = hasattr(self._adc, "read_u16")
-        self._buf = array.array("i", [0] * self.BUFFER_SIZE)
+        self._buf = shared_buf if shared_buf is not None else array.array("i", [0] * self.BUFFER_SIZE)
+        self._max_len = len(self._buf)
 
         self._use_native = False
         self._last_samples = 0
@@ -123,7 +127,7 @@ class AdcCurrentSensor(ICurrentSensor):
         ticks_diff = time.ticks_diff
         start = ticks_us()
         idx = 0
-        max_len = self.BUFFER_SIZE
+        max_len = self._max_len
         window_us = self._window_us
         buf = self._buf
 
@@ -149,14 +153,14 @@ class AdcCurrentSensor(ICurrentSensor):
             return _capture_native_uv(
                 self._adc.read_uv,
                 self._buf,
-                self.BUFFER_SIZE,
+                self._max_len,
                 self._window_us,
             )
         if self._has_read_u16:
             return _capture_native_u16(
                 self._adc.read_u16,
                 self._buf,
-                self.BUFFER_SIZE,
+                self._max_len,
                 self._window_us,
             )
         return self._capture_standard()
@@ -232,9 +236,10 @@ class AdcCurrentSensor(ICurrentSensor):
 
         if self._calibration_mode:
             method = "native" if self._use_native else "standard"
+            ch_tag = "ch=A{} | ".format(self._channel_name) if self._channel_name else ""
             print(
-                "[CAL] method={} | n={} ({:.0f} sps, {:.1f}/cyc) | DC={:.1f} mV | Vrms={:.2f} mV | Irms={:.2f} A".format(
-                    method, count, sps, per_cycle, dc_mv, vrms_mv, self._last_irms
+                "[CAL] {}method={} | n={} ({:.0f} sps, {:.1f}/cyc) | DC={:.1f} mV | Vrms={:.2f} mV | Irms={:.2f} A".format(
+                    ch_tag, method, count, sps, per_cycle, dc_mv, vrms_mv, self._last_irms
                 )
             )
 

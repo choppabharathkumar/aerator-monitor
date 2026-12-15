@@ -117,7 +117,7 @@ def test_main_refuses_to_start_when_sim_false_and_secrets_missing(monkeypatch, c
     import main
     called_sensor = []
     called_notifier = []
-    monkeypatch.setattr(main, "_build_sensor", lambda: called_sensor.append(True))
+    monkeypatch.setattr(main, "_build_channel_sensor", lambda ch, buf: called_sensor.append(True))
     monkeypatch.setattr(main, "_build_notifier", lambda c, s: called_notifier.append(True))
 
     result = main.main()

@@ -1,5 +1,16 @@
 # Changelog — Aerator Monitor
 
+## [0.4.0] - 4-Aerator Multi-Channel Support
+### Added
+- `core/alert_batcher.py`: Pure-Python `AlertBatcher` (`GROUP_WINDOW_SECONDS = 5`) grouping simultaneous STOPPED/BOOT_OFF/REMINDER/RECOVERED/FAULT events, combining mixed events <= 160 ASCII chars and splitting if > 160 (never truncating).
+- `core/multi_channel.py`: Pure-Python `MultiChannelMonitor` managing independent per-channel `AeratorStateMachine`s, shared `toggle_arm_all()`, LED priority, and single-channel sensor fault isolation (`"ALERT: Sensor problem on Aerator N. Pond1"`).
+- `tests/test_multi_channel.py`: 13 tests covering 4-channel independence, labels, grouping, 20 s separation, per-channel thresholds, disabled channels, mixed events, ~38 s worst-case bound, `alert_if_off_at_boot=False`, fault isolation, and exact 5 s boundary mutation check.
+
+### Changed
+- `config.py`, `core/monitor_config.py`, `core/state_machine.py`: Added `CHANNELS` (`1`–`4` on `GPIO34, 35, 32, 33`), optional `label`, `alert_if_off_at_boot`, and `GROUP_WINDOW_SECONDS = 5`.
+- `device/adc_current_sensor.py`, `device/modem_notifier.py`, `main.py`, `diagram.json`: Shared 12 KB ADC buffer across sequential channels, `rxbuf=512` on UART2, sequential loop with inter-channel WDT/modem/button servicing, overrun warning, and 4 Wokwi potentiometers.
+- `README.md` & `docs/`: 4-channel wiring table, stiff shared 1.65 V bias + per-CT burden circuit, standby aerator docs, and updated safety instructions.
+
 ## [0.3.0] - Phase 3: Real Hardware Drivers, Safety Net, and Full Documentation
 ### Added
 - `core/monitor_config.py`: Shared `build_monitor_config(cfg)` helper used by both `main.py` and `tests/`.

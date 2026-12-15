@@ -7,7 +7,7 @@ and timers without touching global module state.
 
 
 class MonitorConfig:
-    """Holds all thresholds, timers, and labels needed by the core state machine."""
+    """Holds all thresholds, timers, and labels needed by one AeratorStateMachine."""
 
     def __init__(
         self,
@@ -25,6 +25,9 @@ class MonitorConfig:
         recovery_seconds: int = 10,
         daily_alive_enabled: bool = False,
         daily_alive_minutes: int = 1440,
+        aerator_name: str = "",
+        aerator_label: str = "",
+        alert_if_off_at_boot: bool = True,
     ) -> None:
         self.pond_name = pond_name
         self.normal_amps_hint = normal_amps_hint
@@ -40,24 +43,28 @@ class MonitorConfig:
         self.recovery_seconds = recovery_seconds
         self.daily_alive_enabled = daily_alive_enabled
         self.daily_alive_minutes = daily_alive_minutes
+        self.aerator_name = aerator_name
+        self.aerator_label = aerator_label
+        self.alert_if_off_at_boot = alert_if_off_at_boot
 
     @classmethod
-    def from_module(cls, cfg) -> "MonitorConfig":
-        """Build a MonitorConfig from a loaded `config` module."""
-        return build_monitor_config(cfg)
+    def from_module(cls, cfg, channel_cfg=None) -> "MonitorConfig":
+        """Build a MonitorConfig from a loaded `config` module and optional channel dict."""
+        return build_monitor_config(cfg, channel_cfg=channel_cfg)
 
 
-def build_monitor_config(cfg) -> MonitorConfig:
+def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
     """
-    Build a MonitorConfig from a `config` module object.
+    Build a MonitorConfig from a `config` module object (plus optional channel dict).
 
     Shared by both `main.py` and `tests/` so config mapping stays identical.
     """
+    ch = channel_cfg or {}
     return MonitorConfig(
         pond_name=cfg.POND_NAME,
-        normal_amps_hint=cfg.NORMAL_AMPS_HINT,
-        run_on_amps=cfg.RUN_ON_AMPS,
-        run_off_amps=cfg.RUN_OFF_AMPS,
+        normal_amps_hint=ch.get("normal_amps_hint", cfg.NORMAL_AMPS_HINT),
+        run_on_amps=ch.get("run_on_amps", cfg.RUN_ON_AMPS),
+        run_off_amps=ch.get("run_off_amps", cfg.RUN_OFF_AMPS),
         run_on_consecutive=cfg.RUN_ON_CONSECUTIVE,
         median_window=cfg.MEDIAN_WINDOW,
         arm_on_first_run=cfg.ARM_ON_FIRST_RUN,
@@ -68,4 +75,7 @@ def build_monitor_config(cfg) -> MonitorConfig:
         recovery_seconds=cfg.RECOVERY_SECONDS,
         daily_alive_enabled=cfg.DAILY_ALIVE_ENABLED,
         daily_alive_minutes=cfg.DAILY_ALIVE_MINUTES,
+        aerator_name=ch.get("name", ""),
+        aerator_label=ch.get("label", ""),
+        alert_if_off_at_boot=ch.get("alert_if_off_at_boot", True),
     )

@@ -140,7 +140,10 @@ class ModemNotifier(INotifier):
         if uart is not None:
             self._uart = uart
         else:
-            self._uart = UART(uart_id, baudrate=baud, tx=tx_pin, rx=rx_pin)
+            try:
+                self._uart = UART(uart_id, baudrate=baud, tx=tx_pin, rx=rx_pin, rxbuf=512)
+            except TypeError:
+                self._uart = UART(uart_id, baudrate=baud, tx=tx_pin, rx=rx_pin)
 
         self._pwrkey = None
         if self._pwrkey_pin_num >= 0 and Pin is not None:

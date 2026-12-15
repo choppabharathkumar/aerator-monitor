@@ -1,18 +1,19 @@
 """
-Aerator Monitor — Root Entry Point (Phase 3: Simulation + Real Hardware).
+Aerator Monitor — Root Entry Point (4-Aerator Multi-Channel ESP32 MicroPython).
 
-Supports both Wokwi simulation (USE_SIM_SENSOR=True, USE_MODEM=False) and
-real ESP32 hardware (AdcCurrentSensor + ModemNotifier / optional TelegramNotifier).
-Cooperative non-blocking loop using time.ticks_ms() and time.ticks_diff().
+Supports up to 4 independent aerators (A1-A4) on ADC1 pins GPIO34, GPIO35,
+GPIO32, GPIO33, with alert batching (GROUP_WINDOW_SECONDS), sequential ~100 ms
+sampling per channel, watchdog feeding between channels, and non-blocking AT SMS.
 """
 
+import array
 import gc
 import machine
 
 import config
 from core.monitor_config import build_monitor_config
+from core.multi_channel import MultiChannelMonitor
 from core.secrets_validator import validate_runtime_secrets
-from core.state_machine import AeratorStateMachine
 from device.button_handler import ButtonHandler
 from device.esp_clock import EspClock
 from device.serial_notifier import SerialNotifier
@@ -63,21 +64,23 @@ def _init_watchdog():
     return None
 
 
-def _build_sensor():
+def _build_channel_sensor(ch: dict, shared_adc_buf):
+    pin = ch["pin"]
+    name = ch.get("name", "")
     if config.USE_SIM_SENSOR:
-        print("[Sensor] Using SimCurrentSensor (Wokwi pot on GPIO{})".format(config.CURRENT_SENSOR_PIN))
-        return SimCurrentSensor(pin=config.CURRENT_SENSOR_PIN, max_amps=config.SIM_MAX_AMPS)
+        return SimCurrentSensor(pin=pin, max_amps=config.SIM_MAX_AMPS)
 
     from device.adc_current_sensor import AdcCurrentSensor
-    print("[Sensor] Using AdcCurrentSensor (CT clamp on GPIO{})".format(config.CURRENT_SENSOR_PIN))
     return AdcCurrentSensor(
-        pin=config.CURRENT_SENSOR_PIN,
+        pin=pin,
         ct_ratio=config.CT_RATIO,
         burden_ohms=config.BURDEN_OHMS,
-        cal_factor=config.CAL_FACTOR,
+        cal_factor=ch.get("cal_factor", config.CAL_FACTOR),
         mains_freq_hz=config.MAINS_FREQ_HZ,
         cycles=config.ADC_CYCLES,
         calibration_mode=config.CALIBRATION_MODE,
+        shared_buf=shared_adc_buf,
+        channel_name=name,
     )
 
 
@@ -114,22 +117,45 @@ def _build_notifier(clock: EspClock, secrets_mod):
 
 
 def main() -> bool:
-    """Initialize configured sensor, notifier, and state machine, then loop."""
+    """Initialize 4-channel monitor, shared notifier/button/LED, and cooperative loop."""
     secrets_mod, secrets_ok = _load_secrets()
     if not secrets_ok:
         return False
 
     clock = EspClock()
-    sensor = _build_sensor()
     notifier = _build_notifier(clock, secrets_mod)
-    monitor_cfg = build_monitor_config(config)
-
-    sm = AeratorStateMachine(
+    monitor = MultiChannelMonitor(
         clock=clock,
-        sensor=sensor,
         notifier=notifier,
-        cfg=monitor_cfg,
+        pond_name=config.POND_NAME,
+        group_window_seconds=config.GROUP_WINDOW_SECONDS,
     )
+
+    shared_adc_buf = None
+    if not config.USE_SIM_SENSOR:
+        from device.adc_current_sensor import AdcCurrentSensor
+        shared_adc_buf = array.array("i", [0] * AdcCurrentSensor.BUFFER_SIZE)
+
+    for ch in config.CHANNELS:
+        enabled = bool(ch.get("enabled", True))
+        sensor = _build_channel_sensor(ch, shared_adc_buf) if enabled else None
+        ch_cfg = build_monitor_config(config, channel_cfg=ch)
+        monitor.add_channel(
+            name=ch["name"],
+            pin=ch["pin"],
+            enabled=enabled,
+            sensor=sensor,
+            cfg=ch_cfg,
+            label=ch.get("label", ""),
+        )
+        print(
+            "[Channel] A{} (GPIO{}) -> {}".format(
+                ch["name"],
+                ch["pin"],
+                "ENABLED" if enabled else "DISABLED",
+            )
+        )
+
     button = ButtonHandler(
         pin=config.BUTTON_PIN,
         clock=clock,
@@ -138,18 +164,19 @@ def main() -> bool:
     led = StatusLed(pin=config.LED_PIN, clock=clock)
     wdt = _init_watchdog()
 
-    led.set_mode(sm.state())
+    led.set_mode(monitor.aggregate_led_state())
 
-    # SerialNotifier is ready immediately; ModemNotifier finishes registration first
     boot_announced = False
     if not config.USE_MODEM:
-        sm.emit_boot_online()
+        monitor.emit_boot_online()
         boot_announced = True
 
-    last_sample_ms = clock.now_ms()
+    enabled_indices = monitor.enabled_indices()
+    last_sweep_start_ms = clock.now_ms()
+    sweep_start_ms = last_sweep_start_ms
+    sweep_pending = []
     last_ui_ms = clock.now_ms()
-    prev_state = sm.state()
-    sample_count = 0
+    sweep_count = 0
 
     while True:
         if wdt is not None:
@@ -157,52 +184,57 @@ def main() -> bool:
 
         now = clock.now_ms()
 
-        # Poll button and refresh LED every UI_POLL_MS (20 ms)
+        # Poll shared button and refresh LED every UI_POLL_MS (20 ms)
         if clock.diff_ms(now, last_ui_ms) >= config.UI_POLL_MS:
             last_ui_ms = now
             if button.poll():
-                new_state = sm.toggle_arm()
-                led.set_mode(new_state)
-                print("[Button] State -> {}".format(new_state))
-                prev_state = new_state
+                new_state = monitor.toggle_arm_all()
+                led.set_mode(monitor.aggregate_led_state())
+                print("[Button] All channels -> {}".format(new_state))
             led.update()
 
-        # Advance non-blocking modem / Wi-Fi state machines
+        # Advance non-blocking modem / Wi-Fi state machines & flush alert batches
         notifier.tick()
+        monitor.batcher().flush_due()
 
-        # Once modem completes SIM/network registration, print boot banner (and send test SMS if enabled)
         if (not boot_announced) and hasattr(notifier, "is_ready") and notifier.is_ready():
             boot_announced = True
             banner = "Aerator Monitor online. Signal: {}. {}.".format(
                 notifier.signal_strength(),
-                "Disarmed" if sm.state() == "DISARMED" else "Armed",
+                "Disarmed" if monitor.aggregate_led_state() == "DISARMED" else "Armed",
             )
             print("[BOOT] {}".format(banner))
             if config.MODEM_TEST_MODE:
                 print("[MODEM_TEST_MODE] Queuing boot test SMS...")
                 notifier.send_alert(banner)
 
-        # Sample current and step state machine once per SAMPLE_INTERVAL_MS (1000 ms)
-        if clock.diff_ms(now, last_sample_ms) >= config.SAMPLE_INTERVAL_MS:
-            last_sample_ms = now
-            cur_state = sm.update()
-            if cur_state != prev_state:
-                print("[State] {} -> {}".format(prev_state, cur_state))
-                led.set_mode(cur_state)
-                prev_state = cur_state
+        # Start a new sequential channel sweep every SAMPLE_INTERVAL_MS (1000 ms)
+        if (not sweep_pending) and clock.diff_ms(now, last_sweep_start_ms) >= config.SAMPLE_INTERVAL_MS:
+            last_sweep_start_ms = now
+            sweep_start_ms = now
+            sweep_pending = list(enabled_indices)
 
-            if not config.CALIBRATION_MODE:
-                print(
-                    "Irms (filtered): {:.2f} A | State: {} | Pond: {}".format(
-                        sm.filtered_amps(),
-                        cur_state,
-                        config.POND_NAME,
+        # Sample ONE channel per loop pass so WDT, modem.tick(), and button stay responsive
+        if sweep_pending:
+            ch_idx = sweep_pending.pop(0)
+            monitor.step_channel(ch_idx)
+            if wdt is not None:
+                wdt.feed()
+
+            if not sweep_pending:
+                sweep_elapsed = clock.diff_ms(clock.now_ms(), sweep_start_ms)
+                if sweep_elapsed > config.SAMPLE_INTERVAL_MS:
+                    print(
+                        "[WARN] Cycle overrun: {} ms > {} ms".format(
+                            sweep_elapsed, config.SAMPLE_INTERVAL_MS
+                        )
                     )
-                )
-
-            sample_count += 1
-            if sample_count % 30 == 0:
-                gc.collect()
+                led.set_mode(monitor.aggregate_led_state())
+                if not config.CALIBRATION_MODE:
+                    print(monitor.format_status_line())
+                sweep_count += 1
+                if sweep_count % 30 == 0:
+                    gc.collect()
 
         if hasattr(machine, "idle"):
             machine.idle()

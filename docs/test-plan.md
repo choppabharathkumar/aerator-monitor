@@ -55,7 +55,25 @@
 | **P3-12** | `test_main_load_secrets_succeeds_when_sim_true_modem_true_and_real_numbers` | Accepts real numbers with `USE_SIM_SENSOR=True` & `USE_MODEM=True` | **PASS** |
 | **P3-13** | `test_config_ships_with_safe_wokwi_defaults` | `USE_SIM_SENSOR=True`, `USE_MODEM=False`, `CALIBRATION_MODE=False`, `MODEM_TEST_MODE=False` | **PASS** |
 
-## 5. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
+## 5. 4-Aerator Multi-Channel Test Results (`tests/test_multi_channel.py`)
+
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **MC-01** | `test_config_channels_pins_and_defaults` | `GROUP_WINDOW_SECONDS=5`, `CHANNELS` 1–4 on `GPIO34,35,32,33`, per-channel config | **PASS** |
+| **MC-02** | `test_channel_independence_and_label_formatting` | Independent A2 (`label="North"`) stops -> `"Aerator 2 (North) STOPPED..."` | **PASS** |
+| **MC-03** | `test_all_four_stop_together_gives_one_grouped_sms` | All 4 stop together -> ONE SMS `"ALERT: Aerators 1,2,3,4 STOPPED. Pond1"` | **PASS** |
+| **MC-04** | `test_two_stop_20s_apart_gives_two_separate_alerts` | Two stops 20 s apart (> 5 s window) -> 2 separate SMS messages | **PASS** |
+| **MC-05** | `test_per_channel_thresholds` | Different per-channel `run_off_amps` evaluated independently | **PASS** |
+| **MC-06** | `test_disabled_channel_is_ignored` | Disabled channel ignored, never alerts, omitted from groups | **PASS** |
+| **MC-07** | `test_grouped_reminders_and_grouped_recovery` | Grouped reminders and grouped `"OK: Aerators 1,2,3,4 RUNNING again. Pond1"` | **PASS** |
+| **MC-08** | `test_mixed_events_combine_within_160_chars_and_split_if_longer` | Mixed STOPPED+RECOVERED combines if <=160 ASCII chars, splits if >160 (never truncates) | **PASS** |
+| **MC-09** | `test_worst_case_alert_time_with_5s_group_window_about_38s` | Worst-case alert latency (~33 s + 5 s = 38 s, <= 40 s) | **PASS** |
+| **MC-10** | `test_alert_if_off_at_boot_false_stays_silent_until_started` | `alert_if_off_at_boot=False` stays silent until first run, then arms & alerts normally | **PASS** |
+| **MC-11** | `test_sensor_fault_isolated_sends_single_alert_and_other_channels_keep_running` | Read exception / invalid sample sends 1 `"Sensor problem"` SMS; other channels unaffected | **PASS** |
+| **MC-12** | `test_shared_button_disarms_all_and_clears_pending_batch` | Shared button disarms all channels & clears pending batch | **PASS** |
+| **MC-13** | `test_grouping_window_exact_boundary_for_mutation_check` | Flushes at exact `5,000 ms` (`>=`, verified via mutation test `>=` -> `>`) | **PASS** |
+
+## 6. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon
 - Real SIMCom A7670C + Jio 4G SMS delivery, `PWRKEY` timing, and VoLTE `ENABLE_CALL` behavior
 - Physical SCT-013 calibration factor tuning against a handheld clamp meter
