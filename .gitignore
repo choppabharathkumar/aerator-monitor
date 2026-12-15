@@ -1,6 +1,9 @@
 # Secrets (NEVER commit real phone numbers, Wi-Fi passwords, or bot tokens)
 secrets.py
 
+# Generated flat build for Wokwi Web
+wokwi_flat/
+
 # Python bytecode & caches
 __pycache__/
 *.py[cod]
