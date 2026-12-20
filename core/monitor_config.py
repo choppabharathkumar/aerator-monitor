@@ -12,9 +12,9 @@ class MonitorConfig:
     def __init__(
         self,
         pond_name: str = "Pond1",
-        normal_amps_hint: str = "5-6A",
-        run_on_amps: float = 3.0,
-        run_off_amps: float = 2.0,
+        normal_amps_hint: str = "2-3A",
+        run_on_amps: float = 1.5,
+        run_off_amps: float = 1.0,
         run_on_consecutive: int = 3,
         median_window: int = 5,
         arm_on_first_run: bool = True,
@@ -32,6 +32,12 @@ class MonitorConfig:
         degraded_fraction: float = 0.5,
         expected_unit_amps=None,
         baseline_amps=None,
+        overload_fraction: float = 1.5,
+        overload_recover_fraction: float = 1.3,
+        overload_seconds: int = 60,
+        overload_repeat_minutes: int = 60,
+        overload_max_repeats: int = 3,
+        threshold_source: str = "global",
     ) -> None:
         self.pond_name = pond_name
         self.normal_amps_hint = normal_amps_hint
@@ -54,6 +60,12 @@ class MonitorConfig:
         self.degraded_fraction = float(degraded_fraction)
         self.expected_unit_amps = expected_unit_amps
         self.baseline_amps = baseline_amps
+        self.overload_fraction = float(overload_fraction)
+        self.overload_recover_fraction = float(overload_recover_fraction)
+        self.overload_seconds = int(overload_seconds)
+        self.overload_repeat_minutes = int(overload_repeat_minutes)
+        self.overload_max_repeats = int(overload_max_repeats)
+        self.threshold_source = threshold_source
 
     @classmethod
     def from_module(cls, cfg, channel_cfg=None) -> "MonitorConfig":
@@ -65,14 +77,25 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
     """
     Build a MonitorConfig from a `config` module object (plus optional channel dict).
 
-    Shared by both `main.py` and `tests/` so config mapping stays identical.
+    Per-channel `run_on_amps`, `run_off_amps`, and `normal_amps_hint` inherit global
+    `cfg` values unless explicitly overridden (non-None) in `channel_cfg`.
     """
     ch = channel_cfg or {}
+
+    has_on = ("run_on_amps" in ch) and (ch["run_on_amps"] is not None)
+    has_off = ("run_off_amps" in ch) and (ch["run_off_amps"] is not None)
+    has_hint = ("normal_amps_hint" in ch) and (ch["normal_amps_hint"] is not None)
+
+    run_on = ch["run_on_amps"] if has_on else cfg.RUN_ON_AMPS
+    run_off = ch["run_off_amps"] if has_off else cfg.RUN_OFF_AMPS
+    hint = ch["normal_amps_hint"] if has_hint else cfg.NORMAL_AMPS_HINT
+    source = "overridden" if (has_on or has_off or has_hint) else "global"
+
     return MonitorConfig(
         pond_name=cfg.POND_NAME,
-        normal_amps_hint=ch.get("normal_amps_hint", cfg.NORMAL_AMPS_HINT),
-        run_on_amps=ch.get("run_on_amps", cfg.RUN_ON_AMPS),
-        run_off_amps=ch.get("run_off_amps", cfg.RUN_OFF_AMPS),
+        normal_amps_hint=hint,
+        run_on_amps=run_on,
+        run_off_amps=run_off,
         run_on_consecutive=cfg.RUN_ON_CONSECUTIVE,
         median_window=cfg.MEDIAN_WINDOW,
         arm_on_first_run=cfg.ARM_ON_FIRST_RUN,
@@ -90,4 +113,10 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
         degraded_fraction=ch.get("degraded_fraction", 0.5),
         expected_unit_amps=ch.get("expected_unit_amps", None),
         baseline_amps=None,
+        overload_fraction=getattr(cfg, "OVERLOAD_FRACTION", 1.5),
+        overload_recover_fraction=getattr(cfg, "OVERLOAD_RECOVER_FRACTION", 1.3),
+        overload_seconds=getattr(cfg, "OVERLOAD_SECONDS", 60),
+        overload_repeat_minutes=getattr(cfg, "OVERLOAD_REPEAT_MINUTES", 60),
+        overload_max_repeats=getattr(cfg, "OVERLOAD_MAX_REPEATS", 3),
+        threshold_source=source,
     )

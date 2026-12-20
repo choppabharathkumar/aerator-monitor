@@ -3,9 +3,11 @@ Pure-Python core state machine for Aerator Monitor.
 
 Supports both:
 - Fallback threshold mode (`run_on_amps` / `run_off_amps`) when no baseline is learned
-- Learned-baseline shared-wire mode (`baseline_amps` + `units` 1..4) with per-unit
-  degraded/recovery hysteresis, escalation, and partial recovery.
+- Learned-baseline shared-wire mode (`baseline_amps` + `units` 1..4) with baseline-derived
+  start/stop levels, per-unit degraded/recovery hysteresis, escalation, partial recovery,
+  and guard-railed overload warning.
 
+Read-only monitoring only: never controls motors or actuators.
 Contains NO `machine`, `uos`, `utime`, `abc`, or `typing` imports.
 """
 
@@ -63,6 +65,16 @@ class AeratorStateMachine:
         self._baseline_amps = cfg.baseline_amps
         self._alerted_stopped_count = 0
 
+        # BOOT diagnostic tracking (>30 s in BOOT with current > 0.3 A)
+        self._last_boot_diag_ms = None
+        self._boot_diag_active = False
+
+        # Overload warning tracking (warning only, learned baseline mode only)
+        self._overload_since_ms = None
+        self._overload_active = False
+        self._overload_last_sent_ms = None
+        self._overload_repeats = 0
+
     def state(self) -> str:
         """Return the current state string."""
         return self._state
@@ -87,8 +99,47 @@ class AeratorStateMachine:
         """Return how many stopped units were last alerted on this wire."""
         return self._alerted_stopped_count
 
+    def boot_diag_active(self) -> bool:
+        """Return True when channel is stuck in BOOT (>30 s) with current > 0.3 A."""
+        return self._boot_diag_active
+
+    def overload_active(self) -> bool:
+        """Return True while an overload warning episode is currently active."""
+        return self._overload_active
+
+    def derived_run_on_amps(self) -> float:
+        """
+        Return the active start threshold (RUN_ON) for this channel.
+
+        With a learned baseline:
+        - units == 1: 50% of unit current (B * 0.50)
+        - units > 1:  B - 0.3 * unit (all units running), or 50% of unit if single-unit style
+        Without a baseline: fixed `cfg.run_on_amps`.
+        """
+        if self._baseline_amps is None:
+            return float(self._cfg.run_on_amps)
+        units = max(1, int(self._cfg.units))
+        unit = self._baseline_amps / float(units)
+        if units == 1:
+            return 0.50 * unit
+        rec_frac = 0.3 if self._cfg.degraded_fraction >= 0.5 else (self._cfg.degraded_fraction * 0.6)
+        return self._baseline_amps - (rec_frac * unit)
+
+    def derived_run_off_amps(self) -> float:
+        """
+        Return the baseline-derived stop threshold (35% of one unit) or config RUN_OFF.
+        """
+        if self._baseline_amps is None:
+            return float(self._cfg.run_off_amps)
+        units = max(1, int(self._cfg.units))
+        unit = self._baseline_amps / float(units)
+        return 0.35 * unit
+
+    def start_threshold(self) -> float:
+        """Alias for the active start level displayed in BOOT diagnostics."""
+        return self.derived_run_on_amps()
+
     def _aerator_title(self) -> str:
-        """Format aerator display name (e.g. 'Aerator 2', 'Aerator 2 (North)', or 'Aerator')."""
         name = self._cfg.aerator_name
         label = self._cfg.aerator_label
         if name and label:
@@ -98,7 +149,6 @@ class AeratorStateMachine:
         return "Aerator"
 
     def _wire_title(self) -> str:
-        """Format shared wire display name (e.g. 'Wire 1' or 'Wire 1 (North)')."""
         name = self._cfg.aerator_name or "1"
         label = self._cfg.aerator_label
         if label:
@@ -106,7 +156,6 @@ class AeratorStateMachine:
         return "Wire {}".format(name)
 
     def _emit_alert(self, kind: str, msg: str) -> bool:
-        """Forward alert either to an AlertBatcher sink or directly to INotifier."""
         if self._alert_sink is not None:
             self._alert_sink(kind, self._cfg.aerator_name, self._cfg.aerator_label, msg)
             return True
@@ -121,7 +170,6 @@ class AeratorStateMachine:
         return self._notifier.send_alert(msg)
 
     def _clear_timers_and_counters(self) -> None:
-        """Reset all outage/recovery timers and counters."""
         self._stop_since_ms = None
         self._recovery_since_ms = None
         self._last_reminder_ms = None
@@ -131,6 +179,15 @@ class AeratorStateMachine:
         self._reminder_count = 0
         self._consecutive_run_count = 0
         self._alerted_stopped_count = 0
+        self._last_boot_diag_ms = None
+        self._boot_diag_active = False
+
+    def _clear_overload_state(self, clear_rate_limit: bool = False) -> None:
+        self._overload_since_ms = None
+        self._overload_active = False
+        self._overload_repeats = 0
+        if clear_rate_limit:
+            self._overload_last_sent_ms = None
 
     def apply_learned_baseline(
         self,
@@ -143,6 +200,7 @@ class AeratorStateMachine:
         if units is not None:
             self._cfg.units = int(units)
         self._clear_timers_and_counters()
+        self._clear_overload_state(clear_rate_limit=True)
         self._filter.reset()
         self._last_filtered_amps = self._baseline_amps
         if reset_to_running:
@@ -155,19 +213,14 @@ class AeratorStateMachine:
     def reset_after_learn(self) -> None:
         """Reset pending timers and filter after a learn pause without changing baseline."""
         self._clear_timers_and_counters()
+        self._clear_overload_state(clear_rate_limit=False)
         self._filter.reset()
         if self._state != STATE_DISARMED:
             self._boot_since_ms = self._clock.now_ms()
             self._state = STATE_BOOT
 
     def toggle_arm(self) -> str:
-        """
-        Toggle between armed monitoring and DISARMED maintenance mode.
-
-        Disarming clears all timers and counters and suppresses all alerts.
-        Re-arming enters BOOT cleanly (resetting filter & boot grace timer) so
-        re-arming while the motor is still off does not fire an instant false alert.
-        """
+        """Toggle between armed monitoring and DISARMED maintenance mode."""
         if self._state == STATE_DISARMED:
             self.force_rearm()
         else:
@@ -177,12 +230,14 @@ class AeratorStateMachine:
     def force_disarm(self) -> None:
         """Put this channel into DISARMED maintenance mode."""
         self._clear_timers_and_counters()
+        self._clear_overload_state(clear_rate_limit=False)
         self._boot_since_ms = None
         self._state = STATE_DISARMED
 
     def force_rearm(self) -> None:
         """Re-arm this channel cleanly into BOOT (preserving any learned baseline)."""
         self._clear_timers_and_counters()
+        self._clear_overload_state(clear_rate_limit=False)
         self._filter.reset()
         self._boot_since_ms = self._clock.now_ms()
         self._state = STATE_BOOT
@@ -353,6 +408,84 @@ class AeratorStateMachine:
             )
             self._emit_alert("ALIVE", msg)
 
+    def _update_boot_diagnostic(self, amps: float, now: int, start_level: float) -> None:
+        if (
+            self._state == STATE_BOOT
+            and self._boot_since_ms is not None
+            and amps > 0.3
+            and amps <= start_level
+            and self._clock.diff_ms(now, self._boot_since_ms) > 30000
+        ):
+            self._boot_diag_active = True
+            if (
+                self._last_boot_diag_ms is None
+                or self._clock.diff_ms(now, self._last_boot_diag_ms) >= 60000
+            ):
+                self._last_boot_diag_ms = now
+                ch_label = self._cfg.aerator_name or "1"
+                print(
+                    "Channel {}: BOOT, current {:.1f}A is below start level {:.1f}A".format(
+                        ch_label, amps, start_level
+                    )
+                )
+        else:
+            self._boot_diag_active = False
+
+    def _check_overload(self, amps: float, now: int) -> None:
+        """
+        Guard-railed overload warning (only with valid learned baseline, never DISARMED/LEARNING).
+
+        Sends at most 1 overload SMS per wire per hour, up to `overload_max_repeats` repeats.
+        Warning only — takes zero automatic action on state.
+        """
+        if self._baseline_amps is None or self._state == STATE_DISARMED:
+            return
+
+        b_amps = self._baseline_amps
+        over_thresh = b_amps * self._cfg.overload_fraction
+        rec_thresh = b_amps * self._cfg.overload_recover_fraction
+        over_ms = int(self._cfg.overload_seconds) * 1000
+        repeat_ms = int(self._cfg.overload_repeat_minutes) * 60000
+
+        if amps > over_thresh:
+            if not self._overload_active:
+                if self._overload_since_ms is None:
+                    self._overload_since_ms = now
+                elif self._clock.diff_ms(now, self._overload_since_ms) >= over_ms:
+                    rate_ok = (
+                        self._overload_last_sent_ms is None
+                        or self._clock.diff_ms(now, self._overload_last_sent_ms) >= repeat_ms
+                    )
+                    self._overload_active = True
+                    self._overload_repeats = 0
+                    if rate_ok:
+                        self._overload_last_sent_ms = now
+                        msg = "WARNING: {} current {:.1f}A, normal {:.1f}A (overload?)".format(
+                            self._wire_title(), amps, b_amps
+                        )
+                        self._emit_alert("OVERLOAD", msg)
+            else:
+                if (
+                    self._overload_repeats < self._cfg.overload_max_repeats
+                    and self._overload_last_sent_ms is not None
+                    and self._clock.diff_ms(now, self._overload_last_sent_ms) >= repeat_ms
+                ):
+                    self._overload_repeats += 1
+                    self._overload_last_sent_ms = now
+                    msg = "WARNING: {} current {:.1f}A, normal {:.1f}A (overload?)".format(
+                        self._wire_title(), amps, b_amps
+                    )
+                    self._emit_alert("OVERLOAD", msg)
+        else:
+            self._overload_since_ms = None
+            if self._overload_active and amps < rec_thresh:
+                self._overload_active = False
+                self._overload_repeats = 0
+                msg = "OK: {} current normal again ({:.1f}A, normal {:.1f}A). {}".format(
+                    self._wire_title(), amps, b_amps, self._cfg.pond_name
+                )
+                self._emit_alert("OVERLOAD_OK", msg)
+
     def update(self) -> str:
         """
         Take one measurement from `self._sensor` and step the state machine.
@@ -368,17 +501,25 @@ class AeratorStateMachine:
         """Step the state machine using an already-acquired current sample."""
         if self._state == STATE_DISARMED:
             self._last_filtered_amps = float(raw_amps)
+            self._boot_diag_active = False
             return self._state
 
-        amps = self._filter.push(raw_amps)
+        # Fast start: seed empty filter in BOOT with the first valid reading (~3s start)
+        if self._state == STATE_BOOT and self._filter.count() == 0:
+            amps = self._filter.seed(raw_amps)
+        else:
+            amps = self._filter.push(raw_amps)
+
         self._last_filtered_amps = amps
         now = self._clock.now_ms()
 
         if self._baseline_amps is not None:
             self._step_learned_mode(amps, now)
+            self._check_overload(amps, now)
         else:
             self._step_fallback_mode(amps, now)
 
+        self._update_boot_diagnostic(amps, now, self.start_threshold())
         self._maybe_send_daily_alive(amps, now)
         return self._state
 
@@ -397,6 +538,7 @@ class AeratorStateMachine:
             if confirmed_run:
                 self._boot_since_ms = None
                 self._stop_since_ms = None
+                self._boot_diag_active = False
                 self._state = STATE_RUNNING
             elif (not self._cfg.arm_on_first_run) and is_below_off:
                 self._stop_since_ms = now
@@ -451,14 +593,25 @@ class AeratorStateMachine:
         units = max(1, int(self._cfg.units))
         unit = b_amps / float(units)
         deg_frac = float(self._cfg.degraded_fraction)
-        rec_frac = 0.3 if deg_frac >= 0.5 else (deg_frac * 0.6)
 
-        degraded_thresh = b_amps - (deg_frac * unit)
-        recover_thresh = b_amps - (rec_frac * unit)
-
-        # Condition 2: for units == 1, keep fixed RUN_OFF_AMPS as an extra stop check
-        is_degraded = (amps < degraded_thresh) or (units == 1 and amps < self._cfg.run_off_amps)
-        is_recovered = (amps >= recover_thresh) and (units != 1 or amps >= self._cfg.run_off_amps)
+        if units == 1:
+            # Derived thresholds (50% / 35% of unit) + fixed RUN_OFF_AMPS extra check
+            derived_run_on = 0.50 * unit
+            derived_run_off = 0.35 * unit
+            degraded_thresh = min(b_amps - (deg_frac * unit), derived_run_off) if deg_frac > 0.65 else (b_amps - deg_frac * unit)
+            # Keep RUN_ON = 0.50*unit for start, RUN_OFF = 0.35*unit (+ degraded_fraction if tightened)
+            if deg_frac < 0.5:
+                degraded_thresh = b_amps - (deg_frac * unit)
+            else:
+                degraded_thresh = derived_run_off
+            is_degraded = (amps < degraded_thresh) or (amps < self._cfg.run_off_amps)
+            is_above_start = (amps > derived_run_on) and (amps >= self._cfg.run_off_amps)
+        else:
+            rec_frac = 0.3 if deg_frac >= 0.5 else (deg_frac * 0.6)
+            degraded_thresh = b_amps - (deg_frac * unit)
+            recover_thresh = b_amps - (rec_frac * unit)
+            is_degraded = amps < degraded_thresh
+            is_above_start = amps >= recover_thresh
 
         if not is_degraded:
             cur_stopped = 0
@@ -466,7 +619,7 @@ class AeratorStateMachine:
             raw_stopped = int(round((b_amps - amps) / unit))
             cur_stopped = max(1, min(units, raw_stopped))
 
-        if is_recovered:
+        if is_above_start:
             self._consecutive_run_count += 1
         else:
             self._consecutive_run_count = 0
@@ -479,6 +632,7 @@ class AeratorStateMachine:
             if confirmed_run:
                 self._boot_since_ms = None
                 self._stop_since_ms = None
+                self._boot_diag_active = False
                 self._state = STATE_RUNNING
             elif (not self._cfg.arm_on_first_run) and is_degraded:
                 self._stop_since_ms = now
@@ -514,7 +668,6 @@ class AeratorStateMachine:
                 self._partial_since_ms = None
                 self._state = STATE_RECOVERY_PENDING
             else:
-                # Check escalation (more aerators stopped on same wire)
                 if cur_stopped > self._alerted_stopped_count:
                     self._partial_since_ms = None
                     if self._escalation_since_ms is None:
@@ -524,7 +677,6 @@ class AeratorStateMachine:
                 else:
                     self._escalation_since_ms = None
 
-                # Check partial recovery (some restarted, >= 1 still stopped)
                 partial_thresh = b_amps - ((self._alerted_stopped_count - 0.3) * unit)
                 if 0 < cur_stopped < self._alerted_stopped_count and amps >= partial_thresh:
                     if self._partial_since_ms is None:
@@ -534,7 +686,6 @@ class AeratorStateMachine:
                 else:
                     self._partial_since_ms = None
 
-                # Periodic reminder while degraded
                 if (
                     self._reminder_count < self._cfg.max_reminders
                     and self._last_reminder_ms is not None

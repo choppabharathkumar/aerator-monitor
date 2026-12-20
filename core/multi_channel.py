@@ -126,6 +126,18 @@ class MultiChannelMonitor:
             pond_name=cfg.pond_name,
         )
         self._slots.append(slot)
+        print(
+            "[Channel] A{} (GPIO{}, {} units) -> {} | run_on={:.1f}A, run_off={:.1f}A, hint={} ({})".format(
+                name,
+                pin,
+                cfg.units,
+                "ENABLED" if enabled else "DISABLED",
+                cfg.run_on_amps,
+                cfg.run_off_amps,
+                cfg.normal_amps_hint,
+                cfg.threshold_source,
+            )
+        )
         return slot
 
     def load_stored_baselines(self) -> dict:
@@ -307,6 +319,8 @@ class MultiChannelMonitor:
                 parts.append("A{}: FAULT".format(slot.name))
             else:
                 st = self._SHORT_STATES.get(slot.machine.state(), slot.machine.state())
+                if slot.machine.boot_diag_active():
+                    st = "BOOT<{:.1f}A".format(slot.machine.start_threshold())
                 no_base = "|NO_BASE" if (slot.machine._cfg.units > 1 and not slot.machine.has_baseline()) else ""
                 amps_shown = slot.last_raw_amps if self._learn.is_learning() else slot.machine.filtered_amps()
                 parts.append("A{}: {:.1f}A ({}{})".format(slot.name, amps_shown, st, no_base))

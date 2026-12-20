@@ -1,5 +1,16 @@
 # Changelog — Aerator Monitor
 
+## [0.6.0] - Fast Start, Threshold Inheritance, Grouped Learn SMS & Overload Warning
+### Added
+- `core/median_filter.py`: `seed(value)` fills empty buffer in `BOOT` for ~3 s fast start.
+- `core/state_machine.py`: Baseline-derived `RUN_ON`/`RUN_OFF` (50%/35% of unit, with fixed `RUN_OFF_AMPS` extra check only for `units == 1`), stuck-in-`BOOT` diagnostic (>30 s & >0.3 A, once/min + Serial status `BOOT<Y.YA`), and guard-railed overload warning (`> 1.5*B` for `60 s`, recovery `< 1.3*B`, 1 SMS/wire/hour, max repeats, warning-only).
+- `tests/test_fast_start_and_overload.py`: Tests covering ~3 s fast start, threshold inheritance & boot printout, baseline-derived thresholds, `BOOT` diagnostic, grouped learn SMS + >160-char split, 6x 3s start-up surge immunity, overload warning/recovery/rate limit, and mutation checks on start threshold, `1.5`, `1.3`, and 1/hr limit.
+
+### Changed
+- `config.py` & `core/monitor_config.py`: Updated 2–3 A starter defaults (`RUN_ON_AMPS = 1.5`, `RUN_OFF_AMPS = 1.0`, `NORMAL_AMPS_HINT = "2-3A"`), per-channel inheritance unless explicitly overridden, and `OVERLOAD_*` constants.
+- `core/learn_manager.py`: Sends ONE grouped SMS (`<= 160` ASCII chars, splitting cleanly if longer) across multi-channel learns while keeping per-wire Serial prints.
+- `README.md` & `docs/`: Explicitly documented read-only monitoring (no motor control), clamp-meter measurement requirement, `BOOT` diagnostic, grouped learn SMS, and overload warning.
+
 ## [0.5.0] - Shared-Wire Learned Baseline Mode
 ### Added
 - `core/baseline_store.py` & `device/flash_baseline_store.py`: Persistent JSON baseline store with atomic `.tmp` + rename writes, `.bak` backup on confirmed overwrites, schema/units validation, and safe corrupt-file fallback.

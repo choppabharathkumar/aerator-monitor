@@ -41,14 +41,15 @@ SAMPLE_INTERVAL_MS = 1000   # Sweep enabled channels once per second (~100 ms pe
 MEDIAN_WINDOW = 5           # Median of last 5 readings rejects single-reading electrical spikes
 
 # ---------------------------------------------------------------------------
-# Default Aerator Detection Thresholds (STARTER SIMULATION PLACEHOLDERS)
-# IMPORTANT: On a real motor, measure loaded and unloaded (belt-off) amps first,
-# then set RUN_OFF_AMPS safely ABOVE the unloaded motor current.
+# Default Aerator Detection Thresholds (2-3 A MOTOR STARTER DEFAULTS)
+# IMPORTANT: On a real motor, measure loaded and unloaded (belt-off) amps with
+# a clamp meter first, then set RUN_OFF_AMPS safely ABOVE unloaded motor current.
+# Channels in CHANNELS inherit these globals unless overridden per channel.
 # ---------------------------------------------------------------------------
 POND_NAME = "Pond1"
-NORMAL_AMPS_HINT = "5-6A"   # Default hint shown in SMS alerts
-RUN_ON_AMPS = 3.0           # Default run-on threshold (must hold for RUN_ON_CONSECUTIVE readings)
-RUN_OFF_AMPS = 2.0          # Default stop threshold (must be < RUN_ON_AMPS for hysteresis)
+NORMAL_AMPS_HINT = "2-3A"   # Default hint shown in SMS alerts
+RUN_ON_AMPS = 1.5           # Default run-on threshold (must hold for RUN_ON_CONSECUTIVE readings)
+RUN_OFF_AMPS = 1.0          # Default stop threshold (must be < RUN_ON_AMPS for hysteresis)
 RUN_ON_CONSECUTIVE = 3      # Consecutive readings > RUN_ON_AMPS required to enter RUNNING
 
 # ---------------------------------------------------------------------------
@@ -57,6 +58,8 @@ RUN_ON_CONSECUTIVE = 3      # Consecutive readings > RUN_ON_AMPS required to ent
 # `units`: aerators on that wire (1..4, practical max 4).
 # `degraded_fraction`: drop fraction of one unit before alerting (default 0.5).
 # `expected_unit_amps`: optional float (e.g. 5.2) to warn if learned unit differs >40%.
+# Optional per-channel threshold overrides (omit or set None to inherit globals):
+#   "run_on_amps": 3.0, "run_off_amps": 2.0, "normal_amps_hint": "5-6A"
 # Set `enabled: False` to ignore unused channels, and `alert_if_off_at_boot: False`
 # for an aerator that is intentionally switched off at boot.
 # ---------------------------------------------------------------------------
@@ -71,9 +74,6 @@ CHANNELS = [
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
-        "run_on_amps": RUN_ON_AMPS,
-        "run_off_amps": RUN_OFF_AMPS,
-        "normal_amps_hint": NORMAL_AMPS_HINT,
         "cal_factor": CAL_FACTOR,
         "alert_if_off_at_boot": True,
     },
@@ -85,9 +85,6 @@ CHANNELS = [
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
-        "run_on_amps": RUN_ON_AMPS,
-        "run_off_amps": RUN_OFF_AMPS,
-        "normal_amps_hint": NORMAL_AMPS_HINT,
         "cal_factor": CAL_FACTOR,
         "alert_if_off_at_boot": True,
     },
@@ -99,9 +96,6 @@ CHANNELS = [
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
-        "run_on_amps": RUN_ON_AMPS,
-        "run_off_amps": RUN_OFF_AMPS,
-        "normal_amps_hint": NORMAL_AMPS_HINT,
         "cal_factor": CAL_FACTOR,
         "alert_if_off_at_boot": True,
     },
@@ -113,16 +107,13 @@ CHANNELS = [
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
-        "run_on_amps": RUN_ON_AMPS,
-        "run_off_amps": RUN_OFF_AMPS,
-        "normal_amps_hint": NORMAL_AMPS_HINT,
         "cal_factor": CAL_FACTOR,
         "alert_if_off_at_boot": True,
     },
 ]
 
 # ---------------------------------------------------------------------------
-# Learned Baseline Settings (Shared-Wire Mode)
+# Learned Baseline & Overload Warning Settings (Shared-Wire Mode)
 # ---------------------------------------------------------------------------
 LEARN_HOLD_SECONDS = 3      # Hold LEARN button (GPIO25) for 3 s to begin learning
 LEARN_SECONDS = 20          # Measure every enabled channel for 20 s
@@ -132,6 +123,12 @@ LEARN_SANITY_PCT = 40.0     # Warn if learned unit amps differs >40% from expect
 RELEARN_DIFF_PCT = 25.0     # Require confirmation if new baseline differs >25% from old
 RELEARN_CONFIRM_SECONDS = 30
 BASELINE_FILE = "baselines.json"
+
+OVERLOAD_FRACTION = 1.5         # Warning if current > 1.5 * learned baseline
+OVERLOAD_RECOVER_FRACTION = 1.3 # Recovery note when current returns < 1.3 * baseline
+OVERLOAD_SECONDS = 60           # Must stay above OVERLOAD_FRACTION * B continuously for 60 s
+OVERLOAD_REPEAT_MINUTES = 60    # At most 1 overload warning SMS per wire per hour
+OVERLOAD_MAX_REPEATS = 3        # Maximum hourly repeats after initial warning
 
 # ---------------------------------------------------------------------------
 # Alert & State Machine Timers

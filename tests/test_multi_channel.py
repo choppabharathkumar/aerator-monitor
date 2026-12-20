@@ -84,9 +84,10 @@ def test_config_channels_pins_and_defaults():
         assert c["alert_if_off_at_boot"] is True
         mc = build_monitor_config(config, channel_cfg=c)
         assert mc.aerator_name == c["name"]
-        assert mc.run_on_amps == c["run_on_amps"]
-        assert mc.run_off_amps == c["run_off_amps"]
-        assert mc.normal_amps_hint == c["normal_amps_hint"]
+        assert mc.run_on_amps == config.RUN_ON_AMPS
+        assert mc.run_off_amps == config.RUN_OFF_AMPS
+        assert mc.normal_amps_hint == config.NORMAL_AMPS_HINT
+        assert mc.threshold_source == "global"
 
 
 def test_channel_independence_and_label_formatting():

@@ -15,6 +15,13 @@ class MedianFilter:
         self._samples = []
         self._last_median = 0.0
 
+    def seed(self, value: float) -> float:
+        """Fill the entire window with `value` (used for fast start in BOOT)."""
+        val = float(value)
+        self._samples = [val] * self._window_size
+        self._last_median = val
+        return self._last_median
+
     def push(self, value: float) -> float:
         """Add a sample and return the current median."""
         val = float(value)

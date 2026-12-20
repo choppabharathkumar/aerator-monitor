@@ -1,7 +1,7 @@
 # Requirements — Aerator Monitor
 
 ## 1. Problem Statement
-Aquaculture pond paddle-wheel aerators must run continuously during critical hours. If an aerator stops—due to manual switch-off, breaker trip, motor burnout, or a broken belt/gearbox causing the motor to spin unloaded—dissolved oxygen drops rapidly. Because the farm has no Wi-Fi and no smartphone app is desired, the controller must alert two caretakers via standard 4G SMS (Jio SIM).
+Aquaculture pond paddle-wheel aerators must run continuously during critical hours. If an aerator stops—due to manual switch-off, breaker trip, motor burnout, or a broken belt/gearbox causing the motor to spin unloaded—dissolved oxygen drops rapidly. Because the farm has no Wi-Fi and no smartphone app is desired, the controller must alert two caretakers via standard 4G SMS (Jio SIM). **The system is strictly read-only monitoring with zero motor control or switching outputs.**
 
 ## 2. User Stories & Acceptance Criteria
 

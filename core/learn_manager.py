@@ -7,6 +7,7 @@ Handles:
 - Stability (<= 10% spread) and minimum current (>= 0.5 A) validation
 - Optional expected_unit_amps (> 40%) sanity warning
 - Re-learn safety (> 25% diff from existing baseline requires confirmation within 30 s + .bak backup)
+- Grouped learn SMS (<= 160 ASCII chars per SMS, splits cleanly if longer, never truncates)
 - Atomic persistence via IBaselineStore
 """
 
@@ -35,6 +36,7 @@ class LearnManager:
     STATE_IDLE = "IDLE"
     STATE_LEARNING = "LEARNING"
     STATE_CONFIRM_PENDING = "CONFIRM_PENDING"
+    MAX_SMS_CHARS = 160
 
     def __init__(
         self,
@@ -117,7 +119,6 @@ class LearnManager:
             if self._clock.diff_ms(now, self._confirm_start_ms) <= self._confirm_ms:
                 self._commit_confirmed_baselines(slots, enabled_indices)
                 return self._state
-            # Expired before press -> drop pending and fall through to fresh learn
             self._pending_confirm = {}
             self._state = self.STATE_IDLE
 
@@ -129,7 +130,6 @@ class LearnManager:
             print("[LEARN] Refused: {}".format(reason))
             return self._state
 
-        # Suspend alerts during learning window
         batcher.clear()
         self._samples = {slots[i].name: [] for i in enabled_indices}
         self._faults = {slots[i].name: False for i in enabled_indices}
@@ -152,29 +152,87 @@ class LearnManager:
             return
         self._samples[slot_name].append(float(amps))
 
-    def _report_accepted(self, slot, b_amps: float, units: int) -> None:
+    def _log_accepted_and_format_item(self, slot, b_amps: float, units: int) -> dict:
+        """Print per-wire Serial log and return SMS formatting pieces."""
         unit_amps = b_amps / float(units)
         aerator_word = "aerator" if units == 1 else "aerators"
-        msg = "Learned Wire {}: {:.1f}A for {} {} ({:.1f}A each)".format(
+        single_msg = "Learned Wire {}: {:.1f}A for {} {} ({:.1f}A each)".format(
             slot.name, b_amps, units, aerator_word, unit_amps
         )
+        warn_flag = False
+        warn_text = ""
+
         exp = slot.machine._cfg.expected_unit_amps
         if exp is not None and float(exp) > 0.0:
             diff_ratio = abs(unit_amps - float(exp)) / float(exp)
             if diff_ratio > (self._sanity_pct / 100.0):
+                warn_flag = True
+                warn_text = "WARN: differs >{}% from expected {:.1f}A!".format(
+                    int(self._sanity_pct), float(exp)
+                )
                 print(
                     "[WARN] Wire {} unit {:.1f}A differs >{}% from expected {:.1f}A!".format(
                         slot.name, unit_amps, int(self._sanity_pct), float(exp)
                     )
                 )
-                warn_suffix = " WARN: differs >{}% from expected {:.1f}A!".format(
-                    int(self._sanity_pct), float(exp)
-                )
-                if len(msg + warn_suffix) <= 160:
-                    msg += warn_suffix
 
-        print("[LEARN] {}".format(msg))
-        self._notifier.send_alert(msg)
+        print("[LEARN] {}{}".format(single_msg, (" " + warn_text) if warn_flag else ""))
+
+        label_tag = "({})".format(slot.label) if slot.label else ""
+        compact = "W{}{}:{:.1f}A({}x{:.1f}A{})".format(
+            slot.name,
+            label_tag,
+            b_amps,
+            units,
+            unit_amps,
+            "!WARN" if warn_flag else "",
+        )
+        return {
+            "single": single_msg,
+            "warn_text": warn_text,
+            "compact": compact,
+        }
+
+    def _emit_learned_sms(self, accepted_items) -> None:
+        """
+        Send ONE grouped SMS when multiple channels are learned together,
+        or split across multiple <=160-char SMS messages without ever truncating.
+        """
+        if not accepted_items:
+            return
+
+        if len(accepted_items) == 1:
+            item = accepted_items[0]
+            msg = item["single"]
+            if item["warn_text"]:
+                combined = "{} {}".format(msg, item["warn_text"])
+                if len(combined) <= self.MAX_SMS_CHARS:
+                    self._notifier.send_alert(combined)
+                else:
+                    self._notifier.send_alert(msg)
+                    self._notifier.send_alert("Wire {}: {}".format(item["name"], item["warn_text"]))
+            else:
+                self._notifier.send_alert(msg)
+            return
+
+        # Multiple channels: pack compact items into "Learned ..." messages <= 160 ASCII chars
+        prefix = "Learned "
+        chunks = []
+        current = ""
+        for item in accepted_items:
+            piece = item["compact"]
+            candidate = (current + ", " + piece) if current else (prefix + piece)
+            if len(candidate) <= self.MAX_SMS_CHARS:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = prefix + piece
+        if current:
+            chunks.append(current)
+
+        for chunk in chunks:
+            self._notifier.send_alert(chunk)
 
     def _save_store(self, create_backup: bool) -> None:
         if self._store is None:
@@ -184,6 +242,7 @@ class LearnManager:
 
     def _commit_confirmed_baselines(self, slots, enabled_indices) -> None:
         by_name = {slots[i].name: slots[i] for i in enabled_indices}
+        accepted_items = []
         for name, item in self._pending_confirm.items():
             slot = by_name.get(name)
             if slot is None:
@@ -192,14 +251,17 @@ class LearnManager:
             units = item["units"]
             self._stored_baselines[name] = {"baseline_amps": b_amps, "units": units}
             slot.machine.apply_learned_baseline(b_amps, units=units, reset_to_running=True)
-            self._report_accepted(slot, b_amps, units)
+            info = self._log_accepted_and_format_item(slot, b_amps, units)
+            info["name"] = name
+            accepted_items.append(info)
 
         self._save_store(create_backup=True)
+        self._emit_learned_sms(accepted_items)
         self._pending_confirm = {}
         self._state = self.STATE_IDLE
 
     def _finish_learning(self, slots, enabled_indices) -> None:
-        accepted_any = False
+        accepted_items = []
         had_existing_store = len(self._stored_baselines) > 0
         self._pending_confirm = {}
 
@@ -245,7 +307,6 @@ class LearnManager:
             old_entry = self._stored_baselines.get(name)
             if old_entry is not None:
                 old_b = float(old_entry["baseline_amps"])
-                # Condition 1: strict > 25% difference requires confirmation + .bak backup
                 if old_b > 0.0 and (abs(new_b - old_b) / old_b) > self._relearn_diff_ratio:
                     self._pending_confirm[name] = {"baseline_amps": new_b, "units": units}
                     msg = "New baseline {:.1f}A, old {:.1f}A (Wire {}). Press LEARN again within 30 s to confirm".format(
@@ -258,11 +319,13 @@ class LearnManager:
 
             self._stored_baselines[name] = {"baseline_amps": new_b, "units": units}
             slot.machine.apply_learned_baseline(new_b, units=units, reset_to_running=True)
-            self._report_accepted(slot, new_b, units)
-            accepted_any = True
+            info = self._log_accepted_and_format_item(slot, new_b, units)
+            info["name"] = name
+            accepted_items.append(info)
 
-        if accepted_any:
+        if accepted_items:
             self._save_store(create_backup=had_existing_store)
+            self._emit_learned_sms(accepted_items)
 
         if self._pending_confirm:
             self._confirm_start_ms = self._clock.now_ms()

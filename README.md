@@ -2,6 +2,8 @@
 
 Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 clip-on current transformer, and a SIMCom A7670C 4G LTE modem (Jio SIM) to send SMS alerts when the aerator stops or recovers.
 
+> **Read-Only Monitoring:** This device is strictly read-only monitoring—it measures AC current non-invasively and sends SMS warnings/alerts. It contains **no relays, contactors, or control outputs** and never switches or controls any motor.
+
 > **Folder Name Note:** If you open this folder on Windows with spaces (`Aerator Monitor`), wrap paths in quotes in terminal commands (e.g. `cd "B:\Aerator Monitor"`). If you prefer no spaces, close your editor, rename the folder to `aerator-monitor`, and reopen it.
 
 ---
@@ -167,20 +169,23 @@ py -m mpremote connect COM3 repl
 6. Once calibrated, set `CALIBRATION_MODE = False`.
 
 ### Configuring Motor Thresholds & Intentionally-Off Aerators (`config.py`)
-1. Measure **normal loaded aerator current** on each motor feeder with your clamp meter (e.g., `5.5 A`) and set `normal_amps_hint`, `run_on_amps`, `run_off_amps`, and `cal_factor` per channel in `CHANNELS`.
-2. Measure **unloaded motor current** (belt disconnected or paddles out of water, e.g., `1.8 A`) and set `run_off_amps` safely **above** unloaded current so a broken belt still alerts.
-3. **Unused channels:** Set `"enabled": False` in `CHANNELS`.
-4. **Intentionally off aerator at boot:** Set `"alert_if_off_at_boot": False` for any standby aerator. It stays silently in `BOOT` (no `"OFF since boot"` alert), automatically arms into `RUNNING` as soon as you switch it on, and alerts normally if it later stops.
+`config.py` ships with starter defaults for **2–3 A motors** (`RUN_ON_AMPS = 1.5`, `RUN_OFF_AMPS = 1.0`, `NORMAL_AMPS_HINT = "2-3A"`), and all channels inherit those global values unless overridden per channel. **Real production values must come from handheld clamp-meter measurements on your actual motor:**
+1. Measure **normal loaded aerator current** on each motor feeder with your clamp meter and set `NORMAL_AMPS_HINT`, `RUN_ON_AMPS`, `RUN_OFF_AMPS`, and `cal_factor` (globally or per channel in `CHANNELS`).
+2. Measure **unloaded motor current** (belt disconnected or paddles out of water) and set `RUN_OFF_AMPS` safely **above** unloaded current so a broken belt still alerts.
+3. If a channel stays in `BOOT` > 30 s with current `> 0.3 A`, Serial prints `Channel N: BOOT, current X.XA is below start level Y.YA` and displays `BOOT<Y.YA` so a wrong threshold is easy to spot.
+4. **Unused channels:** Set `"enabled": False` in `CHANNELS`.
+5. **Intentionally off aerator at boot:** Set `"alert_if_off_at_boot": False` for any standby aerator. It stays silently in `BOOT` (no `"OFF since boot"` alert), automatically arms into `RUNNING` as soon as you switch it on, and alerts normally if it later stops.
 
 ### Shared-Wire "Learned Baseline" Mode (`units = 1..4`)
 When one CT clamp monitors a shared feeder wire powering 1–4 aerators:
 1. Set `"units"` (1 to 4) in `CHANNELS` inside `config.py`. (**4 aerators on one wire is the practical maximum**, because `0.5 × unit = 12.5%` leaves only a narrow margin above a normal 10–12% voltage sag.)
-2. Switch **all** aerators on that wire **ON**, then hold the **LEARN button (`GPIO25`) for 3 seconds**. The ESP32 suspends alerts, measures for `20 s`, and accepts stable (`<= 10%` spread) readings `>= 0.5 A` into `baselines.json` (plus SMS `"Learned Wire 1: 15.6A for 3 aerators (5.2A each)"`).
-3. **Safety checks:**
+2. Switch **all** aerators on that wire **ON**, then hold the **LEARN button (`GPIO25`) for 3 seconds**. The ESP32 suspends alerts, measures for `20 s`, accepts stable (`<= 10%` spread) readings `>= 0.5 A` into `baselines.json`, prints each wire on Serial, and sends a single grouped SMS (splitting automatically if > 160 ASCII chars).
+3. **Derived Thresholds & Safety Checks:**
+   - Learned channels derive `RUN_ON = 50%` and `RUN_OFF = 35%` of one unit's current automatically; for `units = 1`, fixed `RUN_OFF_AMPS` remains active as an extra stop check so an unloaded motor is still caught.
    - Learning refuses to start while `DISARMED` or while any channel is in alert/fault state.
    - If a new baseline differs by **> 25%** from the stored one, it keeps the old baseline and asks you to press **LEARN again within 30 s** to confirm (saving a `.bak` copy first).
-   - For `units = 1`, `run_off_amps` stays active alongside `0.5 × unit` so an unloaded motor is still caught.
-4. **Important Limitations:**
+4. **Overload Warning (Warning Only):** If a learned channel stays above `OVERLOAD_FRACTION * baseline` (`1.5×`) continuously for `OVERLOAD_SECONDS` (`60 s`), it sends `"WARNING: Wire N current X.XA, normal Y.YA (overload?)"` (at most 1 SMS/wire/hour, up to `OVERLOAD_MAX_REPEATS`), and sends a recovery note when returning `< 1.3 * baseline`. Brief 6× motor start-up surges do not trigger it, and the device takes zero automatic motor action.
+5. **Important Limitations:**
    - **Similar motor sizes only:** Motors sharing one wire should be similar in HP/current; otherwise a small motor stopping may drop current by less than `degraded_fraction` (`0.5 × average unit`) and be missed.
    - **Changing `units`:** Whenever you add or remove an aerator on a wire, update `"units"` in `config.py`, upload it, and **run LEARN again** (the ESP32 detects `stored units != config units` at boot and warns you to re-learn).
 
@@ -209,6 +214,7 @@ When one CT clamp monitors a shared feeder wire powering 1–4 aerators:
 ## 10. ELECTRICAL SAFETY (MUST READ BEFORE PANEL WORK)
 
 > **DANGER — LETHAL MAINS VOLTAGE (230 V / 415 V AC):**
+> - **Read-only monitoring:** This hardware only senses current via clip-on CTs; it never switches, trips, or controls any motor.
 > - **Clamp ONE phase wire of each motor feeder only!** Never clamp multiple feeders together, never clamp all 3 phases together, and never clamp a normal 2-core cable (opposing Live and Neutral currents cancel out to ~0 A).
 > - **Use a commercial line splitter cord for desk testing**—**NEVER cut or strip a mains cord yourself** and never touch bare live conductors. The SCT-013 clips around existing *insulated* single-core wire.
 > - **Switch OFF the main isolator/MCB** and verify zero voltage with a tester/multimeter before opening or mounting anything inside the starter panel.

@@ -159,14 +159,6 @@ def main() -> bool:
             cfg=ch_cfg,
             label=ch.get("label", ""),
         )
-        print(
-            "[Channel] A{} (GPIO{}, {} units) -> {}".format(
-                ch["name"],
-                ch["pin"],
-                ch.get("units", 1),
-                "ENABLED" if enabled else "DISABLED",
-            )
-        )
 
     monitor.load_stored_baselines()
 

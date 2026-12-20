@@ -168,7 +168,7 @@ def test_recovery_requires_10s_continuous_run():
 
 
 def test_flapping_around_thresholds_holds_hysteresis_no_alert_storm():
-    sm, clock, sensor, notifier, _ = _make_system()
+    sm, clock, sensor, notifier, _ = _make_system(run_on_amps=3.0, run_off_amps=2.0)
     _enter_running(sm, clock, sensor, 5.5)
 
     # Flap around RUN_ON_AMPS (3.0 A) while RUNNING: median stays ~3.0, never < 2.0 A

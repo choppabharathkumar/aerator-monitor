@@ -92,7 +92,23 @@
 | **LB-13** | `test_learning_suspends_alerts_resets_machines_and_refuses_when_disarmed_or_alerted` | Suspends alerts, resets machines, refuses DISARMED / alert / fault | **PASS** |
 | **LB-14** | `test_grouping_still_works_with_learned_baselines` | Grouping combines simultaneous learned-wire stops | **PASS** |
 
-## 7. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
+## 7. Fast Start, Inheritance, Grouped Learn & Overload Results (`tests/test_fast_start_and_overload.py`)
+
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **FS-01** | `test_config_2_to_3a_motor_defaults` | `RUN_ON_AMPS=1.5`, `RUN_OFF_AMPS=1.0`, `NORMAL_AMPS_HINT="2-3A"` | **PASS** |
+| **FS-02** | `test_threshold_inheritance_and_boot_printout` | Channels inherit globals unless overridden; boot line logs `(global)`/`(overridden)` | **PASS** |
+| **FS-03** | `test_fast_start_detects_running_in_3_seconds_at_boot_and_rearm` | Empty filter in `BOOT` seeds on 1st sample -> `RUNNING` in 3 s | **PASS** |
+| **FS-04** | `test_baseline_derived_thresholds_and_units_gt_1_ignores_fixed_run_off` | Derived `50%`/`35%` unit levels; fixed `RUN_OFF_AMPS` applies only for `units=1` | **PASS** |
+| **FS-05** | `test_boot_diagnostic_after_30s_once_per_minute_and_status_line` | `>30 s` & `>0.3 A` prints once/min + shows `BOOT<1.5A` in status line | **PASS** |
+| **FS-06** | `test_grouped_learn_sms_one_message_and_splits_over_160_chars` | One grouped learn SMS; splits cleanly >160 ASCII chars without truncating | **PASS** |
+| **FS-07** | `test_overload_6x_startup_surge_3s_does_not_trigger` | 6× start-up surge for 3 s triggers zero overload warnings | **PASS** |
+| **FS-08** | `test_overload_warning_recovery_rate_limit_max_repeats_and_guards` | `>1.5*B` 60 s warning, `<1.3*B` recovery, 1/hr limit, max repeats, DISARMED/no-baseline guards | **PASS** |
+| **FS-09** | `test_start_threshold_exact_boundary_for_mutation_check` | Start threshold `>` boundary (verified via mutation `>` -> `>=`) | **PASS** |
+| **FS-10** | `test_overload_1_5_and_1_3_boundaries_for_mutation_check` | `1.5*B` (`>`) & `1.3*B` (`<`) boundaries (verified via mutations) | **PASS** |
+| **FS-11** | `test_overload_1_per_hour_limit_exact_boundary_for_mutation_check` | Exact 60 min `>=` boundary (verified via mutation `>=` -> `>`) | **PASS** |
+
+## 8. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon
 - Real SIMCom A7670C + Jio 4G SMS delivery, `PWRKEY` timing, and VoLTE `ENABLE_CALL` behavior
 - Physical SCT-013 calibration factor tuning against a handheld clamp meter

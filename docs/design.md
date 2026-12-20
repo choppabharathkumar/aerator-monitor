@@ -2,6 +2,8 @@
 
 ## 1. Architecture Overview
 
+> **Read-Only Monitoring:** This system only measures motor current non-invasively via CT clamps and sends alerts/warnings. It has no relays, contactors, or control outputs and never switches or controls any motor.
+
 The firmware is split cleanly into two layers:
 - **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `IBaselineStore`, `MonitorConfig` (`build_monitor_config`), `MedianFilter`, `rms_math`, `secrets_validator`, `baseline_store`, `LearnManager`, `AeratorStateMachine`, `AlertBatcher`, and `MultiChannelMonitor`. Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
 - **`device/` (ESP32 Hardware Layer):** Implements `EspClock`, `SimCurrentSensor`, `AdcCurrentSensor` (5x50Hz-cycle ADC1 RMS + `@micropython.native` auto-fallback + shared 12 KB sample buffer), `FlashBaselineStore` (atomic `.tmp` + rename + `.bak`), `SerialNotifier`, `ModemNotifier` (non-blocking A7670C UART2 AT queue + reset), `TelegramNotifier`, `ButtonHandler` (short press + `poll_hold`), and `StatusLed`.
@@ -27,6 +29,8 @@ The firmware is split cleanly into two layers:
 - **Mixed Events Rule:** If distinct event kinds (e.g. `STOPPED` + `RECOVERED`) arrive in one 5 s window, `AlertBatcher` combines them into **one** SMS if `len(combined) <= 160` ASCII chars; otherwise it sends **separate** SMS messages (never truncating silently).
 - **Intentionally Off at Boot (`alert_if_off_at_boot = False`):** Standby channels remain quietly in `BOOT` past `BOOT_GRACE_MINUTES` (no `"OFF since boot"` alert) and arm automatically to `RUNNING` once started.
 - **Sensor Fault Isolation:** Read errors or invalid samples on one channel emit **one** `"ALERT: Sensor problem on Aerator N. Pond1"` SMS without affecting other channels.
+- **Fast Start & `BOOT` Diagnostic:** On the first valid sample in `BOOT`, `MedianFilter.seed()` fills the window so an already-running motor transitions to `RUNNING` in 3 readings (`~3 s`). If a channel stays in `BOOT` `> 30 s` while `I > 0.3 A`, it prints once/min `"Channel N: BOOT, current X.XA is below start level Y.YA"` and displays `BOOT<Y.YA` in Serial status.
+- **Baseline-Derived Thresholds & Overload Warning:** With a learned baseline $B$, `RUN_ON = 0.50 * unit`, `RUN_OFF = 0.35 * unit` (with fixed `RUN_OFF_AMPS` extra check only for `units == 1`). If `I > 1.5 * B` continuously for `60 s` (when armed & not learning), emits `"WARNING: Wire N current X.XA, normal Y.YA (overload?)"` (<= 1/hour, capped at `OVERLOAD_MAX_REPEATS`), and a recovery note when `I < 1.3 * B`.
 
 ## 3. Timekeeping & `ticks_diff()` Validity Limit
 
