@@ -28,6 +28,10 @@ class MonitorConfig:
         aerator_name: str = "",
         aerator_label: str = "",
         alert_if_off_at_boot: bool = True,
+        units: int = 1,
+        degraded_fraction: float = 0.5,
+        expected_unit_amps=None,
+        baseline_amps=None,
     ) -> None:
         self.pond_name = pond_name
         self.normal_amps_hint = normal_amps_hint
@@ -46,6 +50,10 @@ class MonitorConfig:
         self.aerator_name = aerator_name
         self.aerator_label = aerator_label
         self.alert_if_off_at_boot = alert_if_off_at_boot
+        self.units = int(units)
+        self.degraded_fraction = float(degraded_fraction)
+        self.expected_unit_amps = expected_unit_amps
+        self.baseline_amps = baseline_amps
 
     @classmethod
     def from_module(cls, cfg, channel_cfg=None) -> "MonitorConfig":
@@ -78,4 +86,8 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
         aerator_name=ch.get("name", ""),
         aerator_label=ch.get("label", ""),
         alert_if_off_at_boot=ch.get("alert_if_off_at_boot", True),
+        units=ch.get("units", 1),
+        degraded_fraction=ch.get("degraded_fraction", 0.5),
+        expected_unit_amps=ch.get("expected_unit_amps", None),
+        baseline_amps=None,
     )

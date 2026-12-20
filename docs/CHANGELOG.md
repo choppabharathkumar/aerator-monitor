@@ -1,5 +1,16 @@
 # Changelog — Aerator Monitor
 
+## [0.5.0] - Shared-Wire Learned Baseline Mode
+### Added
+- `core/baseline_store.py` & `device/flash_baseline_store.py`: Persistent JSON baseline store with atomic `.tmp` + rename writes, `.bak` backup on confirmed overwrites, schema/units validation, and safe corrupt-file fallback.
+- `core/learn_manager.py`: Non-blocking 20 s learn workflow (`GPIO25` 3 s hold), stability (<= 10%) & min-current (>= 0.5 A) validation, optional > 40% sanity warning, > 25% re-learn 30 s confirmation safety, and DISARMED/alert/fault refusal guards.
+- `tests/test_learned_baseline.py`: 14 tests covering learn accept/reject, persistence/corruption, >25% confirm/timeout/boundary, units 1–4, 10% & 12% voltage sag, `units=1` `RUN_OFF_AMPS` extra check, escalation/partial/full recovery, boot missing-baseline SMS, and `0.5*unit` boundary/mutation check.
+
+### Changed
+- `config.py`, `core/interfaces.py`, `core/monitor_config.py`, `core/state_machine.py`, `core/multi_channel.py`, `core/alert_batcher.py`: Added `IBaselineStore`, per-channel `units`, `degraded_fraction`, `expected_unit_amps`, learned-mode thresholds (`B - 0.5*unit` / `B - 0.3*unit`), escalation, partial recovery, and `units > 1` boot warning.
+- `device/button_handler.py`, `device/status_led.py`, `main.py`, `diagram.json`: Added `poll_hold()` for `GPIO25` LEARN button (3 s hold), `LEARNING` LED pattern, and Wokwi `LEARN` pushbutton.
+- `README.md` & `docs/`: Documented shared-wire learning, `units=4` practical limit, similar-motor-size constraint, and re-learning after changing `units`.
+
 ## [0.4.0] - 4-Aerator Multi-Channel Support
 ### Added
 - `core/alert_batcher.py`: Pure-Python `AlertBatcher` (`GROUP_WINDOW_SECONDS = 5`) grouping simultaneous STOPPED/BOOT_OFF/REMINDER/RECOVERED/FAULT events, combining mixed events <= 160 ASCII chars and splitting if > 160 (never truncating).

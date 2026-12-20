@@ -11,6 +11,7 @@ Phone numbers and tokens live in secrets.py (git-ignored).
 # ---------------------------------------------------------------------------
 CURRENT_SENSOR_PIN = 34     # Legacy single-channel default (Channel 1 = GPIO34)
 BUTTON_PIN = 27             # Shared push button to GND (internal pull-up) -> Arm / Disarm all
+LEARN_BUTTON_PIN = 25       # Shared LEARN button to GND (hold 3 s to learn baselines)
 LED_PIN = 2                 # Shared onboard blue status LED
 
 # SIMCom A7670C 4G Modem (UART2)
@@ -53,6 +54,9 @@ RUN_ON_CONSECUTIVE = 3      # Consecutive readings > RUN_ON_AMPS required to ent
 # ---------------------------------------------------------------------------
 # Multi-Channel Definitions (4 Aerators on ADC1: GPIO34, GPIO35, GPIO32, GPIO33)
 # Channel `name` stays "1".."4"; set optional `label` (e.g. "North") if desired.
+# `units`: aerators on that wire (1..4, practical max 4).
+# `degraded_fraction`: drop fraction of one unit before alerting (default 0.5).
+# `expected_unit_amps`: optional float (e.g. 5.2) to warn if learned unit differs >40%.
 # Set `enabled: False` to ignore unused channels, and `alert_if_off_at_boot: False`
 # for an aerator that is intentionally switched off at boot.
 # ---------------------------------------------------------------------------
@@ -64,6 +68,9 @@ CHANNELS = [
         "label": "",
         "pin": 34,
         "enabled": True,
+        "units": 1,
+        "degraded_fraction": 0.5,
+        "expected_unit_amps": None,
         "run_on_amps": RUN_ON_AMPS,
         "run_off_amps": RUN_OFF_AMPS,
         "normal_amps_hint": NORMAL_AMPS_HINT,
@@ -75,6 +82,9 @@ CHANNELS = [
         "label": "",
         "pin": 35,
         "enabled": True,
+        "units": 1,
+        "degraded_fraction": 0.5,
+        "expected_unit_amps": None,
         "run_on_amps": RUN_ON_AMPS,
         "run_off_amps": RUN_OFF_AMPS,
         "normal_amps_hint": NORMAL_AMPS_HINT,
@@ -86,6 +96,9 @@ CHANNELS = [
         "label": "",
         "pin": 32,
         "enabled": True,
+        "units": 1,
+        "degraded_fraction": 0.5,
+        "expected_unit_amps": None,
         "run_on_amps": RUN_ON_AMPS,
         "run_off_amps": RUN_OFF_AMPS,
         "normal_amps_hint": NORMAL_AMPS_HINT,
@@ -97,6 +110,9 @@ CHANNELS = [
         "label": "",
         "pin": 33,
         "enabled": True,
+        "units": 1,
+        "degraded_fraction": 0.5,
+        "expected_unit_amps": None,
         "run_on_amps": RUN_ON_AMPS,
         "run_off_amps": RUN_OFF_AMPS,
         "normal_amps_hint": NORMAL_AMPS_HINT,
@@ -104,6 +120,18 @@ CHANNELS = [
         "alert_if_off_at_boot": True,
     },
 ]
+
+# ---------------------------------------------------------------------------
+# Learned Baseline Settings (Shared-Wire Mode)
+# ---------------------------------------------------------------------------
+LEARN_HOLD_SECONDS = 3      # Hold LEARN button (GPIO25) for 3 s to begin learning
+LEARN_SECONDS = 20          # Measure every enabled channel for 20 s
+LEARN_STABILITY_PCT = 10.0  # Reject if (max - min) / median * 100 > 10%
+MIN_LEARN_AMPS = 0.5        # Reject if median amps < 0.5 A
+LEARN_SANITY_PCT = 40.0     # Warn if learned unit amps differs >40% from expected_unit_amps
+RELEARN_DIFF_PCT = 25.0     # Require confirmation if new baseline differs >25% from old
+RELEARN_CONFIRM_SECONDS = 30
+BASELINE_FILE = "baselines.json"
 
 # ---------------------------------------------------------------------------
 # Alert & State Machine Timers

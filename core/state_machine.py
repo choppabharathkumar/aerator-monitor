@@ -1,8 +1,12 @@
 """
 Pure-Python core state machine for Aerator Monitor.
 
-Contains NO `machine`, `uos`, `utime`, `abc`, or `typing` imports so the exact
-same code runs on ESP32 MicroPython and under PC pytest with a FakeClock.
+Supports both:
+- Fallback threshold mode (`run_on_amps` / `run_off_amps`) when no baseline is learned
+- Learned-baseline shared-wire mode (`baseline_amps` + `units` 1..4) with per-unit
+  degraded/recovery hysteresis, escalation, and partial recovery.
+
+Contains NO `machine`, `uos`, `utime`, `abc`, or `typing` imports.
 """
 
 from core.interfaces import IClock, ICurrentSensor, INotifier
@@ -19,7 +23,7 @@ STATE_RECOVERY_PENDING = "RECOVERY_PENDING"
 
 class AeratorStateMachine:
     """
-    Monitors one motor's RMS current and emits non-blocking alerts across outages.
+    Monitors one motor or shared feeder wire and emits non-blocking alerts.
 
     All time comparisons use `clock.diff_ms(now, start)` so 30-bit MicroPython
     `ticks_ms()` wraparound (~12.4 days) never breaks timers (all intervals < ~6 days).
@@ -50,9 +54,14 @@ class AeratorStateMachine:
         self._recovery_since_ms = None
         self._last_reminder_ms = None
         self._outage_since_ms = None
+        self._escalation_since_ms = None
+        self._partial_since_ms = None
         self._reminder_count = 0
         self._consecutive_run_count = 0
         self._last_filtered_amps = 0.0
+
+        self._baseline_amps = cfg.baseline_amps
+        self._alerted_stopped_count = 0
 
     def state(self) -> str:
         """Return the current state string."""
@@ -66,6 +75,18 @@ class AeratorStateMachine:
         """Return the number of outage reminders sent in the current outage."""
         return self._reminder_count
 
+    def has_baseline(self) -> bool:
+        """Return True if a learned baseline is active for this channel."""
+        return self._baseline_amps is not None
+
+    def baseline_amps(self):
+        """Return active learned baseline in amps, or None in fallback mode."""
+        return self._baseline_amps
+
+    def alerted_stopped_count(self) -> int:
+        """Return how many stopped units were last alerted on this wire."""
+        return self._alerted_stopped_count
+
     def _aerator_title(self) -> str:
         """Format aerator display name (e.g. 'Aerator 2', 'Aerator 2 (North)', or 'Aerator')."""
         name = self._cfg.aerator_name
@@ -75,6 +96,14 @@ class AeratorStateMachine:
         if name:
             return "Aerator {}".format(name)
         return "Aerator"
+
+    def _wire_title(self) -> str:
+        """Format shared wire display name (e.g. 'Wire 1' or 'Wire 1 (North)')."""
+        name = self._cfg.aerator_name or "1"
+        label = self._cfg.aerator_label
+        if label:
+            return "Wire {} ({})".format(name, label)
+        return "Wire {}".format(name)
 
     def _emit_alert(self, kind: str, msg: str) -> bool:
         """Forward alert either to an AlertBatcher sink or directly to INotifier."""
@@ -97,8 +126,39 @@ class AeratorStateMachine:
         self._recovery_since_ms = None
         self._last_reminder_ms = None
         self._outage_since_ms = None
+        self._escalation_since_ms = None
+        self._partial_since_ms = None
         self._reminder_count = 0
         self._consecutive_run_count = 0
+        self._alerted_stopped_count = 0
+
+    def apply_learned_baseline(
+        self,
+        baseline_amps: float,
+        units: int = None,
+        reset_to_running: bool = True,
+    ) -> None:
+        """Install a learned baseline and cleanly reset this state machine."""
+        self._baseline_amps = float(baseline_amps)
+        if units is not None:
+            self._cfg.units = int(units)
+        self._clear_timers_and_counters()
+        self._filter.reset()
+        self._last_filtered_amps = self._baseline_amps
+        if reset_to_running:
+            self._boot_since_ms = None
+            self._state = STATE_RUNNING
+        else:
+            self._boot_since_ms = self._clock.now_ms()
+            self._state = STATE_BOOT
+
+    def reset_after_learn(self) -> None:
+        """Reset pending timers and filter after a learn pause without changing baseline."""
+        self._clear_timers_and_counters()
+        self._filter.reset()
+        if self._state != STATE_DISARMED:
+            self._boot_since_ms = self._clock.now_ms()
+            self._state = STATE_BOOT
 
     def toggle_arm(self) -> str:
         """
@@ -121,7 +181,7 @@ class AeratorStateMachine:
         self._state = STATE_DISARMED
 
     def force_rearm(self) -> None:
-        """Re-arm this channel cleanly into BOOT."""
+        """Re-arm this channel cleanly into BOOT (preserving any learned baseline)."""
         self._clear_timers_and_counters()
         self._filter.reset()
         self._boot_since_ms = self._clock.now_ms()
@@ -135,28 +195,82 @@ class AeratorStateMachine:
             return 0
         return int(round(diff / 60000.0))
 
-    def _send_stopped_alert(self, amps: float, now: int) -> None:
-        msg = "ALERT: {} STOPPED. Current {:.1f}A (normal {}). Off for {}s. {}".format(
-            self._aerator_title(),
-            amps,
-            self._cfg.normal_amps_hint,
-            int(self._cfg.alert_delay_seconds),
-            self._cfg.pond_name,
-        )
+    def _send_stopped_alert(self, amps: float, now: int, stopped_count: int = 1) -> None:
+        if self._baseline_amps is not None:
+            units = max(1, int(self._cfg.units))
+            self._alerted_stopped_count = max(1, min(units, int(stopped_count)))
+            msg = "ALERT: {}: {} of {} aerators stopped ({:.1f}A, normal {:.1f}A). {}".format(
+                self._wire_title(),
+                self._alerted_stopped_count,
+                units,
+                amps,
+                self._baseline_amps,
+                self._cfg.pond_name,
+            )
+        else:
+            msg = "ALERT: {} STOPPED. Current {:.1f}A (normal {}). Off for {}s. {}".format(
+                self._aerator_title(),
+                amps,
+                self._cfg.normal_amps_hint,
+                int(self._cfg.alert_delay_seconds),
+                self._cfg.pond_name,
+            )
         self._emit_alert("STOPPED", msg)
         self._outage_since_ms = self._stop_since_ms
         self._last_reminder_ms = now
         self._reminder_count = 0
         self._state = STATE_STOPPED_ALERTED
 
-    def _send_boot_grace_alert(self, amps: float, now: int) -> None:
-        msg = "ALERT: {} OFF since boot. Current {:.1f}A (normal {}). Off {} min. {}".format(
-            self._aerator_title(),
+    def _send_escalation_alert(self, amps: float, now: int, new_count: int) -> None:
+        units = max(1, int(self._cfg.units))
+        self._alerted_stopped_count = max(1, min(units, int(new_count)))
+        self._last_reminder_ms = now
+        self._escalation_since_ms = None
+        msg = "ALERT: {}: {} of {} aerators stopped ({:.1f}A, normal {:.1f}A). {}".format(
+            self._wire_title(),
+            self._alerted_stopped_count,
+            units,
             amps,
-            self._cfg.normal_amps_hint,
-            int(self._cfg.boot_grace_minutes),
+            self._baseline_amps,
             self._cfg.pond_name,
         )
+        self._emit_alert("STOPPED", msg)
+
+    def _send_partial_recovery(self, amps: float, now: int, new_count: int) -> None:
+        units = max(1, int(self._cfg.units))
+        self._alerted_stopped_count = max(1, min(units, int(new_count)))
+        self._last_reminder_ms = now
+        self._partial_since_ms = None
+        msg = "OK: {}: partial recovery, {} of {} still stopped ({:.1f}A, normal {:.1f}A). {}".format(
+            self._wire_title(),
+            self._alerted_stopped_count,
+            units,
+            amps,
+            self._baseline_amps,
+            self._cfg.pond_name,
+        )
+        self._emit_alert("PARTIAL_RECOVERY", msg)
+
+    def _send_boot_grace_alert(self, amps: float, now: int, stopped_count: int = 1) -> None:
+        if self._baseline_amps is not None:
+            units = max(1, int(self._cfg.units))
+            self._alerted_stopped_count = max(1, min(units, int(stopped_count)))
+            msg = "ALERT: {}: {} of {} OFF since boot ({:.1f}A, normal {:.1f}A). {}".format(
+                self._wire_title(),
+                self._alerted_stopped_count,
+                units,
+                amps,
+                self._baseline_amps,
+                self._cfg.pond_name,
+            )
+        else:
+            msg = "ALERT: {} OFF since boot. Current {:.1f}A (normal {}). Off {} min. {}".format(
+                self._aerator_title(),
+                amps,
+                self._cfg.normal_amps_hint,
+                int(self._cfg.boot_grace_minutes),
+                self._cfg.pond_name,
+            )
         self._emit_alert("BOOT_OFF", msg)
         self._outage_since_ms = self._boot_since_ms
         self._last_reminder_ms = now
@@ -167,25 +281,58 @@ class AeratorStateMachine:
         self._reminder_count += 1
         self._last_reminder_ms = now
         off_min = self._elapsed_outage_minutes(now)
-        msg = "REMINDER {}/{}: {} still STOPPED. Current {:.1f}A (normal {}). Off {} min. {}".format(
-            self._reminder_count,
-            int(self._cfg.max_reminders),
-            self._aerator_title(),
-            amps,
-            self._cfg.normal_amps_hint,
-            off_min,
-            self._cfg.pond_name,
-        )
+        if self._baseline_amps is not None:
+            units = max(1, int(self._cfg.units))
+            msg = "REMINDER {}/{}: {}: {} of {} aerators stopped ({:.1f}A, normal {:.1f}A). {}".format(
+                self._reminder_count,
+                int(self._cfg.max_reminders),
+                self._wire_title(),
+                self._alerted_stopped_count,
+                units,
+                amps,
+                self._baseline_amps,
+                self._cfg.pond_name,
+            )
+        else:
+            msg = "REMINDER {}/{}: {} still STOPPED. Current {:.1f}A (normal {}). Off {} min. {}".format(
+                self._reminder_count,
+                int(self._cfg.max_reminders),
+                self._aerator_title(),
+                amps,
+                self._cfg.normal_amps_hint,
+                off_min,
+                self._cfg.pond_name,
+            )
         self._emit_alert("REMINDER", msg)
 
     def _send_recovered(self, amps: float, now: int) -> None:
         off_min = self._elapsed_outage_minutes(now)
-        msg = "OK: {} RUNNING again. Current {:.1f}A. Was off {} min. {}".format(
-            self._aerator_title(),
-            amps,
-            off_min,
-            self._cfg.pond_name,
-        )
+        if self._baseline_amps is not None:
+            units = max(1, int(self._cfg.units))
+            if units > 1:
+                msg = "OK: {}: all {} aerators RUNNING again ({:.1f}A, normal {:.1f}A). Was off {} min. {}".format(
+                    self._wire_title(),
+                    units,
+                    amps,
+                    self._baseline_amps,
+                    off_min,
+                    self._cfg.pond_name,
+                )
+            else:
+                msg = "OK: {} RUNNING again ({:.1f}A, normal {:.1f}A). Was off {} min. {}".format(
+                    self._wire_title(),
+                    amps,
+                    self._baseline_amps,
+                    off_min,
+                    self._cfg.pond_name,
+                )
+        else:
+            msg = "OK: {} RUNNING again. Current {:.1f}A. Was off {} min. {}".format(
+                self._aerator_title(),
+                amps,
+                off_min,
+                self._cfg.pond_name,
+            )
         self._emit_alert("RECOVERED", msg)
         self._clear_timers_and_counters()
         self._boot_since_ms = None
@@ -220,7 +367,6 @@ class AeratorStateMachine:
     def update_with_reading(self, raw_amps: float) -> str:
         """Step the state machine using an already-acquired current sample."""
         if self._state == STATE_DISARMED:
-            # Keep raw reading visible via filtered_amps without altering alerts/timers
             self._last_filtered_amps = float(raw_amps)
             return self._state
 
@@ -228,6 +374,15 @@ class AeratorStateMachine:
         self._last_filtered_amps = amps
         now = self._clock.now_ms()
 
+        if self._baseline_amps is not None:
+            self._step_learned_mode(amps, now)
+        else:
+            self._step_fallback_mode(amps, now)
+
+        self._maybe_send_daily_alive(amps, now)
+        return self._state
+
+    def _step_fallback_mode(self, amps: float, now: int) -> None:
         is_above_on = amps > self._cfg.run_on_amps
         is_below_off = amps < self._cfg.run_off_amps
 
@@ -253,7 +408,7 @@ class AeratorStateMachine:
             ):
                 grace_ms = int(self._cfg.boot_grace_minutes) * 60000
                 if self._clock.diff_ms(now, self._boot_since_ms) >= grace_ms:
-                    self._send_boot_grace_alert(amps, now)
+                    self._send_boot_grace_alert(amps, now, 1)
 
         elif self._state == STATE_RUNNING:
             if is_below_off:
@@ -262,13 +417,12 @@ class AeratorStateMachine:
 
         elif self._state == STATE_STOP_PENDING:
             if confirmed_run:
-                # Recovered before ALERT_DELAY_SECONDS -> cancel silently
                 self._stop_since_ms = None
                 self._state = STATE_RUNNING
             elif self._stop_since_ms is not None:
                 delay_ms = int(self._cfg.alert_delay_seconds) * 1000
                 if self._clock.diff_ms(now, self._stop_since_ms) >= delay_ms:
-                    self._send_stopped_alert(amps, now)
+                    self._send_stopped_alert(amps, now, 1)
 
         elif self._state == STATE_STOPPED_ALERTED:
             if confirmed_run:
@@ -284,7 +438,6 @@ class AeratorStateMachine:
 
         elif self._state == STATE_RECOVERY_PENDING:
             if is_below_off:
-                # Dropped back below RUN_OFF_AMPS before RECOVERY_SECONDS elapsed
                 self._recovery_since_ms = None
                 self._consecutive_run_count = 0
                 self._state = STATE_STOPPED_ALERTED
@@ -293,5 +446,108 @@ class AeratorStateMachine:
                 if self._clock.diff_ms(now, self._recovery_since_ms) >= recovery_ms:
                     self._send_recovered(amps, now)
 
-        self._maybe_send_daily_alive(amps, now)
-        return self._state
+    def _step_learned_mode(self, amps: float, now: int) -> None:
+        b_amps = self._baseline_amps
+        units = max(1, int(self._cfg.units))
+        unit = b_amps / float(units)
+        deg_frac = float(self._cfg.degraded_fraction)
+        rec_frac = 0.3 if deg_frac >= 0.5 else (deg_frac * 0.6)
+
+        degraded_thresh = b_amps - (deg_frac * unit)
+        recover_thresh = b_amps - (rec_frac * unit)
+
+        # Condition 2: for units == 1, keep fixed RUN_OFF_AMPS as an extra stop check
+        is_degraded = (amps < degraded_thresh) or (units == 1 and amps < self._cfg.run_off_amps)
+        is_recovered = (amps >= recover_thresh) and (units != 1 or amps >= self._cfg.run_off_amps)
+
+        if not is_degraded:
+            cur_stopped = 0
+        else:
+            raw_stopped = int(round((b_amps - amps) / unit))
+            cur_stopped = max(1, min(units, raw_stopped))
+
+        if is_recovered:
+            self._consecutive_run_count += 1
+        else:
+            self._consecutive_run_count = 0
+
+        confirmed_run = self._consecutive_run_count >= self._cfg.run_on_consecutive
+        delay_ms = int(self._cfg.alert_delay_seconds) * 1000
+        recovery_ms = int(self._cfg.recovery_seconds) * 1000
+
+        if self._state == STATE_BOOT:
+            if confirmed_run:
+                self._boot_since_ms = None
+                self._stop_since_ms = None
+                self._state = STATE_RUNNING
+            elif (not self._cfg.arm_on_first_run) and is_degraded:
+                self._stop_since_ms = now
+                self._state = STATE_STOP_PENDING
+            elif (
+                self._cfg.arm_on_first_run
+                and self._cfg.alert_if_off_at_boot
+                and self._boot_since_ms is not None
+            ):
+                grace_ms = int(self._cfg.boot_grace_minutes) * 60000
+                if self._clock.diff_ms(now, self._boot_since_ms) >= grace_ms:
+                    self._send_boot_grace_alert(amps, now, max(1, cur_stopped))
+
+        elif self._state == STATE_RUNNING:
+            if is_degraded:
+                self._stop_since_ms = now
+                self._escalation_since_ms = None
+                self._partial_since_ms = None
+                self._state = STATE_STOP_PENDING
+
+        elif self._state == STATE_STOP_PENDING:
+            if confirmed_run:
+                self._stop_since_ms = None
+                self._state = STATE_RUNNING
+            elif self._stop_since_ms is not None:
+                if self._clock.diff_ms(now, self._stop_since_ms) >= delay_ms:
+                    self._send_stopped_alert(amps, now, max(1, cur_stopped))
+
+        elif self._state == STATE_STOPPED_ALERTED:
+            if confirmed_run:
+                self._recovery_since_ms = now
+                self._escalation_since_ms = None
+                self._partial_since_ms = None
+                self._state = STATE_RECOVERY_PENDING
+            else:
+                # Check escalation (more aerators stopped on same wire)
+                if cur_stopped > self._alerted_stopped_count:
+                    self._partial_since_ms = None
+                    if self._escalation_since_ms is None:
+                        self._escalation_since_ms = now
+                    elif self._clock.diff_ms(now, self._escalation_since_ms) >= delay_ms:
+                        self._send_escalation_alert(amps, now, cur_stopped)
+                else:
+                    self._escalation_since_ms = None
+
+                # Check partial recovery (some restarted, >= 1 still stopped)
+                partial_thresh = b_amps - ((self._alerted_stopped_count - 0.3) * unit)
+                if 0 < cur_stopped < self._alerted_stopped_count and amps >= partial_thresh:
+                    if self._partial_since_ms is None:
+                        self._partial_since_ms = now
+                    elif self._clock.diff_ms(now, self._partial_since_ms) >= recovery_ms:
+                        self._send_partial_recovery(amps, now, cur_stopped)
+                else:
+                    self._partial_since_ms = None
+
+                # Periodic reminder while degraded
+                if (
+                    self._reminder_count < self._cfg.max_reminders
+                    and self._last_reminder_ms is not None
+                ):
+                    remind_ms = int(self._cfg.remind_every_minutes) * 60000
+                    if self._clock.diff_ms(now, self._last_reminder_ms) >= remind_ms:
+                        self._send_reminder(amps, now)
+
+        elif self._state == STATE_RECOVERY_PENDING:
+            if is_degraded:
+                self._recovery_since_ms = None
+                self._consecutive_run_count = 0
+                self._state = STATE_STOPPED_ALERTED
+            elif self._recovery_since_ms is not None:
+                if self._clock.diff_ms(now, self._recovery_since_ms) >= recovery_ms:
+                    self._send_recovered(amps, now)

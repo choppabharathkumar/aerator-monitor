@@ -41,9 +41,16 @@
     {
       "type": "wokwi-pushbutton",
       "id": "btn1",
-      "top": 140,
+      "top": 110,
       "left": 180,
       "attrs": { "color": "yellow", "label": "ARM/DISARM" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_learn",
+      "top": 190,
+      "left": 180,
+      "attrs": { "color": "green", "label": "LEARN (3s)" }
     },
     {
       "type": "wokwi-resistor",
@@ -82,6 +89,10 @@
 
     [ "btn1:1.l", "esp:27", "gold", [ "h0" ] ],
     [ "btn1:2.l", "esp:GND.2", "black", [ "v0" ] ],
+
+    [ "btn_learn:1.l", "esp:25", "green", [ "h0" ] ],
+    [ "btn_learn:2.l", "esp:GND.2", "black", [ "v0" ] ],
+
     [ "esp:2", "r1:1", "blue", [ "h0" ] ],
     [ "r1:2", "led1:A", "blue", [ "h0" ] ],
     [ "led1:K", "esp:GND.3", "black", [ "v0" ] ]

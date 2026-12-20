@@ -73,7 +73,26 @@
 | **MC-12** | `test_shared_button_disarms_all_and_clears_pending_batch` | Shared button disarms all channels & clears pending batch | **PASS** |
 | **MC-13** | `test_grouping_window_exact_boundary_for_mutation_check` | Flushes at exact `5,000 ms` (`>=`, verified via mutation test `>=` -> `>`) | **PASS** |
 
-## 6. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
+## 6. Learned Baseline Mode Test Results (`tests/test_learned_baseline.py`)
+
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **LB-01** | `test_learn_accepted_and_reported_via_sms` | 20 s stable learn saves baseline & sends `"Learned Wire 1: 15.6A..."` | **PASS** |
+| **LB-02** | `test_learn_sanity_check_warns_above_40_pct_from_expected` | Warns if learned unit deviates >40% from `expected_unit_amps` | **PASS** |
+| **LB-03** | `test_learn_rejected_when_unstable_or_too_low` | Rejects >10% spread & <0.5 A with clear reasons | **PASS** |
+| **LB-04** | `test_persistence_reload_and_corrupt_or_mismatched_units_fallback` | Fake/Flash atomic save, `.bak`, corrupt JSON & mismatched `units` fallback | **PASS** |
+| **LB-05** | `test_relearn_over_25pct_confirm_timeout_and_rejection` | >25% diff keeps old, sends confirm SMS, commits `.bak` on confirm or discards on 30 s timeout | **PASS** |
+| **LB-06** | `test_relearn_exact_25pct_boundary_for_mutation_check` | Exact 25.0% boundary (`>`, verified via mutation test `>` -> `>=`) | **PASS** |
+| **LB-07** | `test_units_1_2_3_4_and_10pct_sag_immunity` | Units 1..4 count accuracy + 10% sag never alerts | **PASS** |
+| **LB-08** | `test_12pct_voltage_sag_borderline_on_4_units` | 12% sag borderline on 4 units (`0.5` vs `0.45` `degraded_fraction`) | **PASS** |
+| **LB-09** | `test_units_1_keeps_fixed_run_off_amps_extra_check` | `units=1` still catches unloaded motor below `RUN_OFF_AMPS` | **PASS** |
+| **LB-10** | `test_one_of_three_stops_then_second_stops_then_partial_and_full_recovery` | `1 of 3` -> `2 of 3` escalation -> partial recovery -> full recovery | **PASS** |
+| **LB-11** | `test_half_unit_boundary_for_mutation_check` | Exact `B - 0.5*unit` boundary (`<`, verified via mutation test `<` -> `<=`) | **PASS** |
+| **LB-12** | `test_boot_sms_and_status_when_units_gt_1_has_no_baseline` | Boot SMS `"Wire 1: no baseline learned. Press LEARN."` + `NO_BASE` status | **PASS** |
+| **LB-13** | `test_learning_suspends_alerts_resets_machines_and_refuses_when_disarmed_or_alerted` | Suspends alerts, resets machines, refuses DISARMED / alert / fault | **PASS** |
+| **LB-14** | `test_grouping_still_works_with_learned_baselines` | Grouping combines simultaneous learned-wire stops | **PASS** |
+
+## 7. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon
 - Real SIMCom A7670C + Jio 4G SMS delivery, `PWRKEY` timing, and VoLTE `ENABLE_CALL` behavior
 - Physical SCT-013 calibration factor tuning against a handheld clamp meter

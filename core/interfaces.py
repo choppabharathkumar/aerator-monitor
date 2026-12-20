@@ -57,3 +57,15 @@ class INotifier:
     def signal_strength(self) -> str:
         """Return human-readable signal strength (e.g. '18' or 'N/A')."""
         return "N/A"
+
+
+class IBaselineStore:
+    """Persistent storage interface for learned per-channel baselines."""
+
+    def load(self):
+        """Load raw baseline dict from storage (returns None or {} if missing/corrupt)."""
+        raise NotImplementedError
+
+    def save(self, data: dict, create_backup: bool = False) -> bool:
+        """Persist baseline dict atomically (optionally keeping a .bak copy first)."""
+        raise NotImplementedError

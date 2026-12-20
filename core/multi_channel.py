@@ -1,9 +1,11 @@
 """
-Pure-Python multi-channel coordinator for up to 4 independent aerators.
+Pure-Python multi-channel coordinator for up to 4 independent aerators/shared wires.
 """
 
 from core.alert_batcher import AlertBatcher
-from core.interfaces import IClock, INotifier
+from core.baseline_store import validate_loaded_baselines
+from core.interfaces import IBaselineStore, IClock, INotifier
+from core.learn_manager import LearnManager
 from core.monitor_config import MonitorConfig
 from core.state_machine import (
     AeratorStateMachine,
@@ -17,7 +19,7 @@ from core.state_machine import (
 
 
 class ChannelSlot:
-    """Holds one aerator channel's sensor, state machine, and fault state."""
+    """Holds one aerator/wire channel's sensor, state machine, and fault state."""
 
     def __init__(
         self,
@@ -42,7 +44,7 @@ class ChannelSlot:
 
 
 class MultiChannelMonitor:
-    """Manages independent per-channel state machines, fault isolation, and alert grouping."""
+    """Manages independent per-channel state machines, learning, fault isolation, and grouping."""
 
     _SHORT_STATES = {
         STATE_BOOT: "BOOT",
@@ -59,18 +61,39 @@ class MultiChannelMonitor:
         notifier: INotifier,
         pond_name: str = "Pond1",
         group_window_seconds: int = 5,
+        baseline_store: IBaselineStore = None,
+        learn_seconds: int = 20,
+        learn_stability_pct: float = 10.0,
+        min_learn_amps: float = 0.5,
+        learn_sanity_pct: float = 40.0,
+        relearn_diff_pct: float = 25.0,
+        relearn_confirm_seconds: int = 30,
     ) -> None:
         self._clock = clock
         self._notifier = notifier
         self._pond_name = pond_name
+        self._store = baseline_store
+        self._min_learn_amps = float(min_learn_amps)
         self._batcher = AlertBatcher(
             clock=clock,
             notifier=notifier,
             pond_name=pond_name,
             group_window_seconds=group_window_seconds,
         )
+        self._learn = LearnManager(
+            clock=clock,
+            notifier=notifier,
+            baseline_store=baseline_store,
+            learn_seconds=learn_seconds,
+            stability_pct=learn_stability_pct,
+            min_learn_amps=min_learn_amps,
+            sanity_pct=learn_sanity_pct,
+            relearn_diff_pct=relearn_diff_pct,
+            confirm_seconds=relearn_confirm_seconds,
+        )
         self._slots = []
         self._enabled_indices = []
+        self._boot_warned_no_baseline = False
 
     def add_channel(
         self,
@@ -105,17 +128,69 @@ class MultiChannelMonitor:
         self._slots.append(slot)
         return slot
 
+    def load_stored_baselines(self) -> dict:
+        """Load & validate baselines from `IBaselineStore` and apply to matching channels."""
+        if self._store is None:
+            return {}
+
+        expected_units = {}
+        for idx in self._enabled_indices:
+            slot = self._slots[idx]
+            expected_units[slot.name] = slot.machine._cfg.units
+
+        raw = self._store.load()
+        valid = validate_loaded_baselines(raw, expected_units, min_learn_amps=self._min_learn_amps)
+        self._learn.seed_stored_baselines(valid)
+
+        for idx in self._enabled_indices:
+            slot = self._slots[idx]
+            entry = valid.get(slot.name)
+            if entry is not None:
+                slot.machine.apply_learned_baseline(
+                    entry["baseline_amps"],
+                    units=entry["units"],
+                    reset_to_running=False,
+                )
+                print(
+                    "[BOOT] Wire {} loaded baseline {:.1f}A ({} units)".format(
+                        slot.name, entry["baseline_amps"], entry["units"]
+                    )
+                )
+        return valid
+
+    def notify_missing_multiunit_baselines(self) -> list:
+        """
+        Condition 3: At boot, if any enabled channel has `units > 1` and no valid
+        learned baseline, send ONE SMS 'Wire N: no baseline learned. Press LEARN.'
+        """
+        if self._boot_warned_no_baseline:
+            return []
+        self._boot_warned_no_baseline = True
+        warned = []
+        for idx in self._enabled_indices:
+            slot = self._slots[idx]
+            if slot.machine._cfg.units > 1 and not slot.machine.has_baseline():
+                msg = "Wire {}: no baseline learned. Press LEARN.".format(slot.name)
+                print("[WARN] {}".format(msg))
+                self._notifier.send_alert(msg)
+                warned.append(slot.name)
+        return warned
+
     def enabled_indices(self):
-        """Return list of indices for enabled channels."""
         return list(self._enabled_indices)
 
     def slots(self):
-        """Return all channel slots (enabled and disabled)."""
         return self._slots
 
     def batcher(self) -> AlertBatcher:
-        """Return the underlying AlertBatcher."""
         return self._batcher
+
+    def learn_manager(self) -> LearnManager:
+        return self._learn
+
+    def trigger_learn(self) -> str:
+        """Trigger learning (or confirm a >25% baseline change)."""
+        return self._learn.trigger_learn(self._slots, self._enabled_indices, self._batcher)
 
     def emit_boot_online(self) -> bool:
         """Emit startup online banner once."""
@@ -139,40 +214,50 @@ class MultiChannelMonitor:
             self._batcher.enqueue("SENSOR_FAULT", slot.name, slot.label, msg)
 
     def step_channel(self, slot_index: int) -> None:
-        """
-        Read and update a single enabled channel cleanly.
-
-        Any exception or invalid reading on one channel is isolated, logged,
-        and reported once without disturbing the other channels.
-        """
+        """Read and update a single enabled channel (collecting learn samples if LEARNING)."""
         slot = self._slots[slot_index]
         if not slot.enabled or slot.machine is None:
             return
 
+        learning = self._learn.is_learning()
         try:
             raw_amps = slot.sensor.read_amps()
             if not slot.sensor.is_valid():
-                self._report_sensor_fault(slot, "invalid sample")
+                if learning:
+                    self._learn.record_sample(slot.name, 0.0, valid=False)
+                else:
+                    self._report_sensor_fault(slot, "invalid sample")
                 return
         except Exception as exc:
-            self._report_sensor_fault(slot, str(exc))
+            if learning:
+                self._learn.record_sample(slot.name, 0.0, valid=False)
+            else:
+                self._report_sensor_fault(slot, str(exc))
             return
 
         slot.fault_active = False
         slot.fault_reported = False
         slot.last_raw_amps = raw_amps
-        slot.machine.update_with_reading(raw_amps)
+
+        if learning:
+            self._learn.record_sample(slot.name, raw_amps, valid=True)
+        else:
+            slot.machine.update_with_reading(raw_amps)
+
+    def tick_background(self) -> None:
+        """Advance learn timers and alert batch flush."""
+        self._learn.tick(self._slots, self._enabled_indices)
+        if not self._learn.is_learning():
+            self._batcher.flush_due()
 
     def update_all(self) -> None:
-        """Step all enabled channels and flush any due grouped alerts."""
+        """Step all enabled channels, learn manager, and flush any due grouped alerts."""
         for idx in self._enabled_indices:
             self.step_channel(idx)
-        self._batcher.flush_due()
+        self.tick_background()
 
     def toggle_arm_all(self) -> str:
-        """
-        Shared button action: if any channel is armed, disarm all; else re-arm all.
-        """
+        """Shared button action: if any channel is armed, disarm all; else re-arm all."""
         if not self._enabled_indices:
             return STATE_DISARMED
 
@@ -191,7 +276,9 @@ class MultiChannelMonitor:
         return STATE_BOOT
 
     def aggregate_led_state(self) -> str:
-        """Choose the highest-priority LED state across all enabled channels."""
+        """Choose the highest-priority LED state across learning & enabled channels."""
+        if self._learn.is_learning():
+            return "LEARNING"
         if not self._enabled_indices:
             return STATE_DISARMED
 
@@ -220,6 +307,10 @@ class MultiChannelMonitor:
                 parts.append("A{}: FAULT".format(slot.name))
             else:
                 st = self._SHORT_STATES.get(slot.machine.state(), slot.machine.state())
-                parts.append("A{}: {:.1f}A ({})".format(slot.name, slot.machine.filtered_amps(), st))
+                no_base = "|NO_BASE" if (slot.machine._cfg.units > 1 and not slot.machine.has_baseline()) else ""
+                amps_shown = slot.last_raw_amps if self._learn.is_learning() else slot.machine.filtered_amps()
+                parts.append("A{}: {:.1f}A ({}{})".format(slot.name, amps_shown, st, no_base))
+        if self._learn.is_learning():
+            parts.append("LEARNING")
         parts.append("Pond: {}".format(self._pond_name))
         return " | ".join(parts)

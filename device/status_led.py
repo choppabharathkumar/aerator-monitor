@@ -20,6 +20,7 @@ class StatusLed:
         "ALERT": (250, 250),        # Fast blink when alerted
         "STOPPED_ALERTED": (250, 250),
         "RECOVERY_PENDING": (150, 850),
+        "LEARNING": (100, 100),     # Rapid learn-in-progress blink
     }
 
     def __init__(self, pin: int, clock: IClock) -> None:

@@ -3,9 +3,9 @@
 ## 1. Architecture Overview
 
 The firmware is split cleanly into two layers:
-- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `MonitorConfig` (`build_monitor_config`), `MedianFilter`, `rms_math`, `secrets_validator`, `AeratorStateMachine`, `AlertBatcher`, and `MultiChannelMonitor`. Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
-- **`device/` (ESP32 Hardware Layer):** Implements `EspClock`, `SimCurrentSensor`, `AdcCurrentSensor` (5x50Hz-cycle ADC1 RMS + `@micropython.native` auto-fallback + shared 12 KB sample buffer), `SerialNotifier`, `ModemNotifier` (non-blocking A7670C UART2 AT queue + reset), `TelegramNotifier`, `ButtonHandler`, and `StatusLed`.
-- **Root (`/`):** `boot.py`, `main.py`, `config.py`, `secrets_example.py` (plus git-ignored `secrets.py`), matching the exact ESP32 flash root layout.
+- **`core/` (Pure Python, Hardware-Independent):** Contains `IClock`, `ICurrentSensor`, `INotifier`, `IBaselineStore`, `MonitorConfig` (`build_monitor_config`), `MedianFilter`, `rms_math`, `secrets_validator`, `baseline_store`, `LearnManager`, `AeratorStateMachine`, `AlertBatcher`, and `MultiChannelMonitor`. Zero `machine`, `uos`, `utime`, `abc`, or `typing` imports—runs identically on ESP32 MicroPython and PC `pytest`.
+- **`device/` (ESP32 Hardware Layer):** Implements `EspClock`, `SimCurrentSensor`, `AdcCurrentSensor` (5x50Hz-cycle ADC1 RMS + `@micropython.native` auto-fallback + shared 12 KB sample buffer), `FlashBaselineStore` (atomic `.tmp` + rename + `.bak`), `SerialNotifier`, `ModemNotifier` (non-blocking A7670C UART2 AT queue + reset), `TelegramNotifier`, `ButtonHandler` (short press + `poll_hold`), and `StatusLed`.
+- **Root (`/`):** `boot.py`, `main.py`, `config.py`, `secrets_example.py` (plus git-ignored `secrets.py` & `baselines.json`), matching the exact ESP32 flash root layout.
 
 ## 2. Pinout Table (ESP32 DevKit V1 — 30-pin)
 
@@ -16,7 +16,8 @@ The firmware is split cleanly into two layers:
 | A3 CT Clamp / Potentiometer | `GPIO32` | Analog Input (`ADC1_CH4`) | ADC1 pin. |
 | A4 CT Clamp / Potentiometer | `GPIO33` | Analog Input (`ADC1_CH5`) | ADC1 pin. |
 | Arm / Disarm Button (Shared) | `GPIO27` | Digital Input (`PULL_UP`) | Active-low momentary switch to GND; toggles all channels. |
-| Status LED (Shared) | `GPIO2` | Digital Output | Onboard LED (highest-priority state across channels). |
+| LEARN Button (Shared) | `GPIO25` | Digital Input (`PULL_UP`) | Hold 3 s to learn shared-wire baselines (short press confirms >25% diff). |
+| Status LED (Shared) | `GPIO2` | Digital Output | Onboard LED (highest-priority state across channels + LEARNING). |
 | A7670C Modem RX2 | `GPIO16` | UART2 RX | Connect to Modem `TX`. |
 | A7670C Modem TX2 | `GPIO17` | UART2 TX | Connect to Modem `RX`. |
 | A7670C `PWRKEY` | `GPIO4` | Digital Output (Optional) | Set `MODEM_PWRKEY_PIN = -1` in `config.py` if board auto-boots. |

@@ -4,6 +4,11 @@ secrets.py
 # Generated flat build for Wokwi Web
 wokwi_flat/
 
+# Persistent learned baselines on flash/local tests
+baselines.json
+baselines.json.tmp
+baselines.json.bak
+
 # Python bytecode & caches
 __pycache__/
 *.py[cod]

@@ -43,7 +43,8 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 | **A3 CT Lead 2** (Lead 1 -> shared 1.65 V) | `GPIO32` (`ADC1_CH4`) | ADC1 pin. |
 | **A4 CT Lead 2** (Lead 1 -> shared 1.65 V) | `GPIO33` (`ADC1_CH5`) | ADC1 pin. |
 | **Shared 1.65 V Midpoint** | `3.3 V` via `2.2 kΩ` & `GND` via `2.2 kΩ` + `47 µF` | One shared stiff bias rail feeding Lead 1 of all active CTs. |
-| **Push Button (Shared)** | `GPIO27` and `GND` | Internal `PULL_UP` enabled; disarms/re-arms all 4 channels together. |
+| **Push Button (Arm/Disarm)** | `GPIO27` and `GND` | Internal `PULL_UP` enabled; short press disarms/re-arms all 4 channels. |
+| **LEARN Button (Shared)** | `GPIO25` and `GND` | Internal `PULL_UP` enabled; hold **3 s** while all aerators run to learn baselines. |
 | **Status LED (Shared)** | `GPIO2` (onboard LED) | Shows highest-priority state across all active channels. |
 | **A7670C `TXD`** | `GPIO16` (`RX2`) | UART2 RX. (Ensure A7670C I/O logic level is 3.3 V compatible.) |
 | **A7670C `RXD`** | `GPIO17` (`TX2`) | UART2 TX. |
@@ -80,7 +81,7 @@ Copy-Item secrets_example.py secrets.py
 ## 4. How to Run in Wokwi Simulator
 
 ### Option A: Wokwi Web (Easiest — Flat File Upload)
-1. Run `py build_wokwi_flat.py` so `wokwi_flat/` contains all 21 flattened top-level files (Wokwi Web rejects `/` in filenames).
+1. Run `py build_wokwi_flat.py` so `wokwi_flat/` contains all flattened top-level files (Wokwi Web rejects `/` in filenames).
 2. Open [https://wokwi.com/projects/new/micropython-esp32](https://wokwi.com/projects/new/micropython-esp32).
 3. Replace `diagram.json` with `wokwi_flat/diagram.json` and upload all `.py` files from `wokwi_flat/` at the top level.
 4. Ensure `USE_SIM_SENSOR = True` and `USE_MODEM = False` in `config.py`, then press **Play**.
@@ -102,6 +103,7 @@ Copy-Item secrets_example.py secrets.py
 - Turn **all 4 pots** to `0 A` together -> after ~38 s prints **ONE** grouped SMS: `ALERT: Aerators 1,2,3,4 STOPPED. Pond1`.
 - Turn pots back above `3.0 A` for 10 s + `5 s` grouping -> prints `OK: Aerators 1,2,3,4 RUNNING again. Pond1`.
 - Press the yellow button (`GPIO27`) to toggle `DISARMED` across all 4 channels (1 Hz slow LED blink, pending batches cleared, zero alerts).
+- Hold the green **LEARN button (`GPIO25`) for 3 s** while pots are running to collect a 20 s baseline (`baselines.json`), or test re-learn confirmation when changing by >25%.
 
 ---
 
@@ -169,6 +171,18 @@ py -m mpremote connect COM3 repl
 2. Measure **unloaded motor current** (belt disconnected or paddles out of water, e.g., `1.8 A`) and set `run_off_amps` safely **above** unloaded current so a broken belt still alerts.
 3. **Unused channels:** Set `"enabled": False` in `CHANNELS`.
 4. **Intentionally off aerator at boot:** Set `"alert_if_off_at_boot": False` for any standby aerator. It stays silently in `BOOT` (no `"OFF since boot"` alert), automatically arms into `RUNNING` as soon as you switch it on, and alerts normally if it later stops.
+
+### Shared-Wire "Learned Baseline" Mode (`units = 1..4`)
+When one CT clamp monitors a shared feeder wire powering 1–4 aerators:
+1. Set `"units"` (1 to 4) in `CHANNELS` inside `config.py`. (**4 aerators on one wire is the practical maximum**, because `0.5 × unit = 12.5%` leaves only a narrow margin above a normal 10–12% voltage sag.)
+2. Switch **all** aerators on that wire **ON**, then hold the **LEARN button (`GPIO25`) for 3 seconds**. The ESP32 suspends alerts, measures for `20 s`, and accepts stable (`<= 10%` spread) readings `>= 0.5 A` into `baselines.json` (plus SMS `"Learned Wire 1: 15.6A for 3 aerators (5.2A each)"`).
+3. **Safety checks:**
+   - Learning refuses to start while `DISARMED` or while any channel is in alert/fault state.
+   - If a new baseline differs by **> 25%** from the stored one, it keeps the old baseline and asks you to press **LEARN again within 30 s** to confirm (saving a `.bak` copy first).
+   - For `units = 1`, `run_off_amps` stays active alongside `0.5 × unit` so an unloaded motor is still caught.
+4. **Important Limitations:**
+   - **Similar motor sizes only:** Motors sharing one wire should be similar in HP/current; otherwise a small motor stopping may drop current by less than `degraded_fraction` (`0.5 × average unit`) and be missed.
+   - **Changing `units`:** Whenever you add or remove an aerator on a wire, update `"units"` in `config.py`, upload it, and **run LEARN again** (the ESP32 detects `stored units != config units` at boot and warns you to re-learn).
 
 ### Testing the Jio 4G Modem (`MODEM_TEST_MODE`)
 1. Insert an active Jio SIM (PIN unlocked, SMS plan active) into the A7670C with antenna attached and 5 V ≥ 2 A PSU connected.

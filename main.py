@@ -1,9 +1,9 @@
 """
-Aerator Monitor — Root Entry Point (4-Aerator Multi-Channel ESP32 MicroPython).
+Aerator Monitor — Root Entry Point (4-Aerator + Learned Baseline Mode).
 
-Supports up to 4 independent aerators (A1-A4) on ADC1 pins GPIO34, GPIO35,
-GPIO32, GPIO33, with alert batching (GROUP_WINDOW_SECONDS), sequential ~100 ms
-sampling per channel, watchdog feeding between channels, and non-blocking AT SMS.
+Supports up to 4 independent aerators/shared wires on ADC1 pins GPIO34, GPIO35,
+GPIO32, GPIO33, persistent flash baseline learning via LEARN button (GPIO25, 3s hold),
+shared arm/disarm button (GPIO27), alert grouping, and non-blocking AT SMS.
 """
 
 import array
@@ -11,11 +11,13 @@ import gc
 import machine
 
 import config
+from core.learn_manager import LearnManager
 from core.monitor_config import build_monitor_config
 from core.multi_channel import MultiChannelMonitor
 from core.secrets_validator import validate_runtime_secrets
 from device.button_handler import ButtonHandler
 from device.esp_clock import EspClock
+from device.flash_baseline_store import FlashBaselineStore
 from device.serial_notifier import SerialNotifier
 from device.sim_current_sensor import SimCurrentSensor
 from device.status_led import StatusLed
@@ -117,18 +119,27 @@ def _build_notifier(clock: EspClock, secrets_mod):
 
 
 def main() -> bool:
-    """Initialize 4-channel monitor, shared notifier/button/LED, and cooperative loop."""
+    """Initialize 4-channel monitor, persistent baseline store, buttons, and loop."""
     secrets_mod, secrets_ok = _load_secrets()
     if not secrets_ok:
         return False
 
     clock = EspClock()
     notifier = _build_notifier(clock, secrets_mod)
+    baseline_store = FlashBaselineStore(config.BASELINE_FILE)
+
     monitor = MultiChannelMonitor(
         clock=clock,
         notifier=notifier,
         pond_name=config.POND_NAME,
         group_window_seconds=config.GROUP_WINDOW_SECONDS,
+        baseline_store=baseline_store,
+        learn_seconds=config.LEARN_SECONDS,
+        learn_stability_pct=config.LEARN_STABILITY_PCT,
+        min_learn_amps=config.MIN_LEARN_AMPS,
+        learn_sanity_pct=config.LEARN_SANITY_PCT,
+        relearn_diff_pct=config.RELEARN_DIFF_PCT,
+        relearn_confirm_seconds=config.RELEARN_CONFIRM_SECONDS,
     )
 
     shared_adc_buf = None
@@ -149,15 +160,23 @@ def main() -> bool:
             label=ch.get("label", ""),
         )
         print(
-            "[Channel] A{} (GPIO{}) -> {}".format(
+            "[Channel] A{} (GPIO{}, {} units) -> {}".format(
                 ch["name"],
                 ch["pin"],
+                ch.get("units", 1),
                 "ENABLED" if enabled else "DISABLED",
             )
         )
 
-    button = ButtonHandler(
+    monitor.load_stored_baselines()
+
+    arm_button = ButtonHandler(
         pin=config.BUTTON_PIN,
+        clock=clock,
+        debounce_ms=config.BUTTON_DEBOUNCE_MS,
+    )
+    learn_button = ButtonHandler(
+        pin=config.LEARN_BUTTON_PIN,
         clock=clock,
         debounce_ms=config.BUTTON_DEBOUNCE_MS,
     )
@@ -169,6 +188,7 @@ def main() -> bool:
     boot_announced = False
     if not config.USE_MODEM:
         monitor.emit_boot_online()
+        monitor.notify_missing_multiunit_baselines()
         boot_announced = True
 
     enabled_indices = monitor.enabled_indices()
@@ -177,6 +197,7 @@ def main() -> bool:
     sweep_pending = []
     last_ui_ms = clock.now_ms()
     sweep_count = 0
+    learn_hold_ms = int(config.LEARN_HOLD_SECONDS) * 1000
 
     while True:
         if wdt is not None:
@@ -184,18 +205,27 @@ def main() -> bool:
 
         now = clock.now_ms()
 
-        # Poll shared button and refresh LED every UI_POLL_MS (20 ms)
+        # Poll shared buttons and refresh LED every UI_POLL_MS (20 ms)
         if clock.diff_ms(now, last_ui_ms) >= config.UI_POLL_MS:
             last_ui_ms = now
-            if button.poll():
+            if arm_button.poll():
                 new_state = monitor.toggle_arm_all()
                 led.set_mode(monitor.aggregate_led_state())
                 print("[Button] All channels -> {}".format(new_state))
+
+            if monitor.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING:
+                if learn_button.poll():
+                    monitor.trigger_learn()
+                    led.set_mode(monitor.aggregate_led_state())
+            elif learn_button.poll_hold(learn_hold_ms):
+                monitor.trigger_learn()
+                led.set_mode(monitor.aggregate_led_state())
+
             led.update()
 
-        # Advance non-blocking modem / Wi-Fi state machines & flush alert batches
+        # Advance non-blocking modem / learn / batcher state machines
         notifier.tick()
-        monitor.batcher().flush_due()
+        monitor.tick_background()
 
         if (not boot_announced) and hasattr(notifier, "is_ready") and notifier.is_ready():
             boot_announced = True
@@ -207,6 +237,7 @@ def main() -> bool:
             if config.MODEM_TEST_MODE:
                 print("[MODEM_TEST_MODE] Queuing boot test SMS...")
                 notifier.send_alert(banner)
+            monitor.notify_missing_multiunit_baselines()
 
         # Start a new sequential channel sweep every SAMPLE_INTERVAL_MS (1000 ms)
         if (not sweep_pending) and clock.diff_ms(now, last_sweep_start_ms) >= config.SAMPLE_INTERVAL_MS:
@@ -214,7 +245,7 @@ def main() -> bool:
             sweep_start_ms = now
             sweep_pending = list(enabled_indices)
 
-        # Sample ONE channel per loop pass so WDT, modem.tick(), and button stay responsive
+        # Sample ONE channel per loop pass so WDT, modem.tick(), and buttons stay responsive
         if sweep_pending:
             ch_idx = sweep_pending.pop(0)
             monitor.step_channel(ch_idx)

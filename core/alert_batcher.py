@@ -31,7 +31,7 @@ class AlertBatcher:
     """Groups simultaneous or near-simultaneous channel alerts into concise SMS."""
 
     MAX_SMS_CHARS = 160
-    _KIND_ORDER = ("STOPPED", "BOOT_OFF", "REMINDER", "RECOVERED", "SENSOR_FAULT", "ALIVE")
+    _KIND_ORDER = ("STOPPED", "BOOT_OFF", "REMINDER", "PARTIAL_RECOVERY", "RECOVERED", "SENSOR_FAULT", "ALIVE")
 
     def __init__(
         self,
@@ -88,6 +88,8 @@ class AlertBatcher:
             return "ALERT: Aerators {} OFF since boot. {}".format(names_csv, self._pond_name)
         if kind == "REMINDER":
             return "REMINDER: Aerators {} still STOPPED. {}".format(names_csv, self._pond_name)
+        if kind == "PARTIAL_RECOVERY":
+            return "OK: Aerators {} partial recovery. {}".format(names_csv, self._pond_name)
         if kind == "RECOVERED":
             return "OK: Aerators {} RUNNING again. {}".format(names_csv, self._pond_name)
         if kind == "SENSOR_FAULT":
