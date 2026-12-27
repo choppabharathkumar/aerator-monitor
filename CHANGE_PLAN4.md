@@ -20,3 +20,9 @@
 - **`OBSERVE_ONLY` flag (default `False`):** When `True`, sends only daily summary and boot/learn messages (zero alerts, zero calls) and prints an hourly min/max line on Serial.
 - **Daily Summary (default ON in `"level"` mode):** Tracks `min / max / avg` incrementally (4 scalar variables, zero buffers) and sends `"Alive. Now 18.1A, learned 18.2A, today min 17.4 max 18.9 avg 18.1"`.
 - **Calls:** `ENABLE_CALL` remains `False` by default; SMS is primary.
+
+### Small Change Amendment (Level Mode High-Current Warning, `MAX_AMPS` Ceiling, and Pre-Learn Flush)
+- **High-Current Warning (`> HIGH_WARN_FRACTION * B`, default `1.6` for `10 s`):** Sends `"WARNING: Current high X.XA vs normal B.BA. Ground motor on? Press LEARN so aerators stay watched, else check overload. Pond1"` (≤ 160 ASCII chars); repeats every `10 min` (max `3`); recovers when `< 1.3 * B` for `30 s`; supersedes the mild `1.3x..1.6x` notice for the same event.
+- **Absolute Ceiling (`MAX_AMPS`, default `0.0` disabled):** When `> 0.0` in `"level"` mode (with or without baseline), `> MAX_AMPS` for `5 s` sends `"DANGER: Current X.XA above limit Y.YA. Check for overload or short circuit. Pond1"`, repeats every `10 min` (max `6`), recovers with hysteresis (`< 0.95 * MAX_AMPS` for `30 s`, max `1` recovery note per `10 min`). When `MAX_AMPS == 0.0` in level mode, prints one Serial warning at boot and appends `", MAX_AMPS: not set"` to the daily summary SMS.
+- **Pre-Learn Confirmed-Alert Flush:** Before starting `LEARN` in `"level"` mode, if any channel is in `STOPPED_ALERTED` with pending alert(s) in the batcher, flush immediately (never flush unconfirmed `STOP_PENDING`).
+- **Guards:** Level mode only; `OBSERVE_ONLY` suppresses all of these; calls remain behind `ENABLE_CALL`.

@@ -139,6 +139,12 @@ class MultiChannelMonitor:
                 cfg.threshold_source,
             )
         )
+        if enabled and cfg.mode == "level" and cfg.max_amps <= 0.0:
+            print(
+                "[WARN] A{}: MAX_AMPS is not set (0.0A). Set MAX_AMPS in config.py from main breaker/cable rating.".format(
+                    name
+                )
+            )
         return slot
 
     def load_stored_baselines(self) -> dict:

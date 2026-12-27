@@ -187,7 +187,9 @@ In `"level"` mode (default on Channel 1 `GPIO34`), there is **no aerator count**
 4. **Other Features in Level Mode:**
    - **No baseline at boot:** Sends `"No baseline learned. Press LEARN."` and still watches for total power loss (`< MIN_RUN_AMPS`, default `1.0 A`).
    - **Drop hints:** Drops `>= LARGE_DROP_AMPS` (`8.0 A`) mention `"Ground motor off? Press LEARN twice if intended."`; drops below `0.2 * B` or `MIN_RUN_AMPS` warn `"Power cut, all stopped or sensor unplugged?"`.
-   - **Higher than learned:** Sustained current `> 1.3 * B` for `60 s` sends `"Current higher than learned: X.XA vs B.BA. Press LEARN if this is normal"` (max once per hour).
+   - **Higher than learned:** Mild current rise (`> 1.3 * B` up to `1.6 * B` for `60 s`) sends `"Current higher than learned: X.XA vs B.BA. Press LEARN if this is normal"` (max once per hour).
+   - **High-Current Warning (`> HIGH_WARN_FRACTION * B`, default `1.6×` for `10 s`):** Supersedes the mild notice and warns `"WARNING: Current high X.XA vs normal B.BA. Ground motor on? Press LEARN so aerators stay watched, else check overload. Pond1"` (repeats every `10 min`, max `3` times; clears when `< 1.3 * B` for `30 s`).
+   - **Setting `MAX_AMPS` (Absolute Safety Ceiling):** Set `MAX_AMPS` in [config.py](file:///b:/Aerator%20Monitor/config.py) to slightly below your main MCB breaker or main feeder cable rating (e.g. `MAX_AMPS = 45.0` on a `50 A` breaker/wire). While `MAX_AMPS = 0.0` (disabled), the device prints a boot warning on Serial and includes `"MAX_AMPS: not set"` in the daily summary. When set (`> 0.0`), sustained current `> MAX_AMPS` for `5 s` sends `"DANGER: Current X.XA above limit Y.YA..."` (every `10 min`, max `6`; works even before LEARN; clears once `< 0.95 * MAX_AMPS` for `30 s`, max 1 recovery SMS per `10 min`).
    - **Daily Summary:** Enabled by default (`LEVEL_DAILY_ALIVE_ENABLED = True`) — sends `"Alive. Now X.XA, learned B.BA, today min ... max ... avg ..."` every 24 h.
 
 ### Shared-Wire "Learned Baseline" Mode (`units = 1..4`, `"threshold"` mode)

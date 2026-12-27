@@ -1,5 +1,12 @@
 # Changelog — Aerator Monitor
 
+## [0.7.2] - Level-Mode High-Current Warning, `MAX_AMPS` Ceiling & Pre-Learn Alert Flush
+### Added
+- `config.py` & `core/monitor_config.py`: `HIGH_WARN_FRACTION=1.6`, `HIGH_WARN_SECONDS=10`, `HIGH_WARN_RECOVER_FRACTION=1.3`, `HIGH_WARN_RECOVER_SECONDS=30`, `HIGH_WARN_REPEAT_MINUTES=10`, `HIGH_WARN_MAX_REPEATS=3`, `MAX_AMPS=0.0`, `MAX_AMPS_SECONDS=5`, `MAX_AMPS_RECOVER_FRACTION=0.95`, `MAX_AMPS_RECOVER_SECONDS=30`, `MAX_AMPS_REPEAT_MINUTES=10`, `MAX_AMPS_MAX_REPEATS=6`, `MAX_AMPS_RECOVER_COOLDOWN_MINUTES=10`.
+- `core/state_machine.py` & `core/multi_channel.py`: Level-mode `> 1.6*B` (`10 s`) warning superseding the mild `1.3x` notice (3 repeats @ 10 min, recovery `< 1.3*B` for 30 s), `MAX_AMPS` ceiling with/without baseline (`0.95*MAX_AMPS` 30 s hysteresis + 10 min recovery cooldown), and boot/daily `"MAX_AMPS: not set"` notices when `MAX_AMPS == 0.0`.
+- `core/alert_batcher.py` & `core/learn_manager.py`: Public `flush_now(kinds=...)` flushing already-confirmed `STOPPED_ALERTED` alerts immediately before `LEARN` starts (never `STOP_PENDING`).
+- `README.md` & `tests/test_adaptive_level.py`: Documented setting `MAX_AMPS`, added 5 comprehensive tests (`AL-19`..`AL-23`) + mutation checks on `1.6`, `10 s`, `MAX_AMPS`, and `0.95` hysteresis.
+
 ## [0.7.1] - Level-Mode LEARN During Active Alerts (Bug Fix)
 ### Fixed
 - `core/learn_manager.py` & `core/multi_channel.py`: Allowed `mode="level"` to run `LEARN` during `STOP_PENDING`, `STOPPED_ALERTED`, and `RECOVERY_PENDING` (while `"threshold"` / `units > 1` modes keep refusing), preserving active alerts and reminders during confirmation, timeout, or rejected attempts.

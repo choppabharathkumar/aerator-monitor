@@ -47,6 +47,8 @@ def _make_level_monitor(
     min_run_amps: float = 1.0,
     daily_alive_enabled: bool = True,
     observe_only: bool = False,
+    max_amps: float = 0.0,
+    group_window_seconds: int = 0,
 ):
     clock = FakeClock()
     notifier = FakeNotifier(signal="21")
@@ -54,7 +56,7 @@ def _make_level_monitor(
         clock=clock,
         notifier=notifier,
         pond_name="Pond1",
-        group_window_seconds=0,  # Immediate flush in single main-wire tests
+        group_window_seconds=group_window_seconds,
         baseline_store=store,
         learn_seconds=20,
         learn_stability_pct=10.0,
@@ -73,6 +75,7 @@ def _make_level_monitor(
         level_high_fraction=1.3,
         overload_seconds=60,
         overload_repeat_minutes=60,
+        max_amps=max_amps,
         daily_alive_enabled=daily_alive_enabled,
         daily_alive_minutes=1440,
         observe_only=observe_only,
@@ -830,3 +833,326 @@ def test_level_state_guard_allows_alert_while_threshold_still_refuses_for_mutati
     _step(mon_thr, clock_thr, 35)
     assert mon_thr.slots()[0].machine.state() == STATE_STOPPED_ALERTED
     assert mon_thr.trigger_learn() == LearnManager.STATE_IDLE
+
+
+def test_high_warn_threshold_1_6_and_10s_delay_for_mutation_check():
+    """Exact 1.6*B boundary (>, not >=) & exact 10s delay (>=, not >), plus length check with large numbers."""
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 20.0, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=20.0, daily_alive_enabled=False)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Exact 1.6 * 20.0 = 32.0A -> must NOT trigger HIGH_WARN (even after 20 s)
+    sensor.amps = 32.0
+    _step(mon, clock, 20)
+    assert [m for m in notifier.messages if "WARNING: Current high" in m] == []
+
+    # Drop back to normal to clear mild timer, then step to 32.1A -> wait until median crosses > 32.0
+    sensor.amps = 20.0
+    _step(mon, clock, 10)
+    notifier.messages.clear()
+
+    sensor.amps = 32.1
+    # Push 3 samples so median is 32.1A (1st sample of >32.0 starts 10s timer)
+    while mon.slots()[0].machine.filtered_amps() <= 32.0:
+        _step(mon, clock, 1)
+
+    # At 9 s elapsed above 1.6*B -> NOT sent yet; at exact 10 s -> sent!
+    _step(mon, clock, 9)
+    assert notifier.messages == []
+    _step(mon, clock, 1)
+    assert len(notifier.messages) == 1
+    assert "Press LEARN so aerators stay watched" in notifier.messages[0]
+    assert len(notifier.messages[0]) <= 160
+
+    # Length test with large 3-digit numbers
+    store_big = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 150.0, "units": 1, "mode": "level"}}}
+    )
+    mon_b, clock_b, sensor_b, notif_b = _make_level_monitor(store=store_big, initial_amps=150.0, daily_alive_enabled=False)
+    mon_b.load_stored_baselines()
+    _step(mon_b, clock_b, 3)
+    sensor_b.amps = 250.5
+    _step(mon_b, clock_b, 15)
+    assert len(notif_b.messages) == 1
+    assert len(notif_b.messages[0]) <= 160
+    assert all(ord(ch) < 128 for ch in notif_b.messages[0])
+
+
+def test_high_warn_3s_6x_startup_surge_does_not_trigger():
+    """6x motor start-up surge lasting 3s must not trigger HIGH_WARN."""
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 10.0, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=10.0, daily_alive_enabled=False)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    sensor.amps = 60.0
+    _step(mon, clock, 3)
+    sensor.amps = 10.0
+    _step(mon, clock, 15)
+    assert notifier.messages == []
+
+
+def test_high_warn_ground_motor_scenario_repeats_recovery_supersedes_mild_and_learn_stops_warnings():
+    """
+    Ground motor (+~11A above 18.0A = 29.5A > 1.6*18.0=28.8A):
+    - Sends ONE WARNING at 10s (supersedes 60s mild notice for the same event).
+    - Repeats every 10 min, max 3 repeats while persisting.
+    - Recovers when < 1.3 * B for 30s.
+    - Second ground-motor run -> press LEARN -> sets 29.5A and stops further warnings.
+    """
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.0, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=18.0, daily_alive_enabled=False)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    sensor.amps = 29.5
+    _step(mon, clock, 15)
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0] == (
+        "WARNING: Current high 29.5A vs normal 18.0A. Ground motor on? Press LEARN so aerators stay watched, else check overload. Pond1"
+    )
+    assert len(notifier.messages[0]) <= 160
+
+    # At 70s, mild "Current higher than learned" must NOT also fire (superseded!)
+    _step(mon, clock, 60)
+    assert len(notifier.messages) == 1
+    assert not any("Current higher than learned" in m for m in notifier.messages)
+
+    # Hold persistent for 50 minutes -> 1 initial + max 3 repeats = 4 total WARNINGs
+    _step(mon, clock, 50 * 60)
+    warnings = [m for m in notifier.messages if m.startswith("WARNING: Current high")]
+    assert len(warnings) == 4
+    assert not any("Current higher than learned" in m for m in notifier.messages)
+
+    # Drop to 1.4*B (25.2A >= 1.3*18.0=23.4A) -> stays active, no mild notice & no recovery yet
+    sensor.amps = 25.2
+    _step(mon, clock, 70)
+    assert len(notifier.messages) == 4
+
+    # Drop below 1.3*18.0 = 23.4A (to 18.0A): 29s no recovery, 30s sends OK recovery
+    notifier.messages.clear()
+    sensor.amps = 18.0
+    while mon.slots()[0].machine.filtered_amps() >= 23.4:
+        _step(mon, clock, 1)
+    _step(mon, clock, 29)
+    assert notifier.messages == []
+    _step(mon, clock, 1)
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0] == "OK: High current cleared (18.0A, normal 18.0A). Pond1"
+
+    # Ground motor switches ON again -> 1 warning -> farmer presses LEARN -> no further warnings
+    notifier.messages.clear()
+    sensor.amps = 29.5
+    _step(mon, clock, 15)
+    assert len(notifier.messages) == 1
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step(mon, clock, 20)
+    assert mon.slots()[0].machine.baseline_amps() == 29.5
+    assert notifier.messages[-1] == "Learned 29.5A (was 18.0A, +11.5A)"
+
+    notifier.messages.clear()
+    _step(mon, clock, 20 * 60)
+    assert notifier.messages == []
+
+
+def test_max_amps_ceiling_with_and_without_baseline_repeats_hysteresis_and_mutation_check():
+    """
+    Req 2 & Cond 2:
+    - MAX_AMPS works WITHOUT baseline and WITH baseline, in level mode only.
+    - Exact MAX_AMPS does not trigger (>, not >=); > MAX_AMPS for 5s sends DANGER, repeats @ 10m max 6.
+    - Hysteresis: stays latched while >= 0.95*MAX_AMPS (hovering around limit causes zero flapping);
+      recovers only after < 0.95*MAX_AMPS for 30s, at most once per 10 min.
+    """
+    # Part A: WITHOUT any learned baseline, max_amps=45.0
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=MemLevelStore(None), initial_amps=20.0, max_amps=45.0, daily_alive_enabled=False
+    )
+    mon.load_stored_baselines()
+    assert mon.slots()[0].machine.has_baseline() is False
+    _step(mon, clock, 3)
+
+    # Exact ceiling 45.0A -> does NOT trigger (> required -> mutation check)
+    sensor.amps = 45.0
+    _step(mon, clock, 15)
+    assert notifier.messages == []
+
+    # 47.0A for 5s -> triggers DANGER
+    sensor.amps = 47.0
+    _step(mon, clock, 10)
+    dangers = [m for m in notifier.messages if m.startswith("DANGER:")]
+    assert len(dangers) == 1
+    assert dangers[0] == "DANGER: Current 47.0A above limit 45.0A. Check for overload or short circuit. Pond1"
+    assert len(dangers[0]) <= 160
+
+    # Hold 80 min -> 1 initial + max 6 repeats = 7 total DANGER SMS
+    _step(mon, clock, 80 * 60)
+    dangers = [m for m in notifier.messages if m.startswith("DANGER:")]
+    assert len(dangers) == 7
+
+    # Hover around limit (44.8A <-> 45.2A, above 0.95*45.0 = 42.75A) -> NO recovery flapping!
+    notifier.messages.clear()
+    for s in range(40):
+        sensor.amps = 44.8 if (s % 2 == 0) else 45.2
+        _step(mon, clock, 1)
+    assert notifier.messages == []
+
+    # Sit at exact 0.95 * 45.0 = 42.75A -> must NOT recover (< 0.95*MAX_AMPS required -> mutation check)
+    sensor.amps = 42.75
+    _step(mon, clock, 40)
+    assert notifier.messages == []
+
+    # Drop to 42.5A (< 42.75A): 29s no recovery, 30s sends 1 recovery SMS
+    sensor.amps = 42.5
+    while mon.slots()[0].machine.filtered_amps() >= 42.75:
+        _step(mon, clock, 1)
+    _step(mon, clock, 29)
+    assert notifier.messages == []
+    _step(mon, clock, 1)
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0] == "OK: Current 42.5A back below limit 45.0A. Pond1"
+
+    # Re-trigger & recover within same 10 minutes -> max 1 recovery note per 10 min
+    notifier.messages.clear()
+    sensor.amps = 47.0
+    _step(mon, clock, 10)
+    assert any(m.startswith("DANGER:") for m in notifier.messages)
+    notifier.messages.clear()
+    sensor.amps = 42.5
+    _step(mon, clock, 40)
+    assert notifier.messages == []  # Rate-limited inside 10-min cooldown
+
+    # Part B: WITH baseline in level mode
+    store_b = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 35.0, "units": 1, "mode": "level"}}}
+    )
+    mon_b, clock_b, sensor_b, notif_b = _make_level_monitor(
+        store=store_b, initial_amps=35.0, max_amps=45.0, daily_alive_enabled=False
+    )
+    mon_b.load_stored_baselines()
+    _step(mon_b, clock_b, 3)
+    sensor_b.amps = 47.0
+    _step(mon_b, clock_b, 8)
+    assert any(m.startswith("DANGER: Current 47.0A above limit 45.0A") for m in notif_b.messages)
+
+    # Part C: Disabled when MAX_AMPS=0.0, and ignored in non-level mode
+    mon_off, clock_off, sensor_off, notif_off = _make_level_monitor(
+        store=MemLevelStore(None), initial_amps=20.0, max_amps=0.0, daily_alive_enabled=False
+    )
+    sensor_off.amps = 90.0
+    _step(mon_off, clock_off, 20)
+    assert not any(m.startswith("DANGER:") for m in notif_off.messages)
+
+    clock_thr = FakeClock()
+    notif_thr = FakeNotifier()
+    mon_thr = MultiChannelMonitor(clock=clock_thr, notifier=notif_thr, pond_name="Pond1", group_window_seconds=0)
+    sensor_thr = FakeSensor(amps=50.0)
+    mon_thr.add_channel(
+        "1",
+        34,
+        True,
+        sensor_thr,
+        MonitorConfig(pond_name="Pond1", aerator_name="1", mode="threshold", max_amps=45.0),
+    )
+    _step(mon_thr, clock_thr, 20)
+    assert not any(m.startswith("DANGER:") for m in notif_thr.messages)
+
+
+def test_max_amps_unset_boot_serial_warning_and_daily_sms_and_observe_only_and_flush_before_learn(capsys):
+    """
+    Cond 3, Req 3 & 4:
+    - MAX_AMPS == 0.0 in level mode prints 1 boot warning on Serial & appends "MAX_AMPS: not set" to daily SMS.
+    - MAX_AMPS > 0.0 omits both.
+    - OBSERVE_ONLY suppresses HIGH_WARN & MAX_AMPS (ENABLE_CALL remains False).
+    - Pre-LEARN flush sends confirmed STOPPED_ALERTED SMS immediately, NEVER STOP_PENDING (< 30s).
+    """
+    assert config.MAX_AMPS == 0.0
+    assert config.ENABLE_CALL is False
+
+    # 1) Unset MAX_AMPS boot warning + daily SMS text
+    store0 = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon0, clock0, _, notif0 = _make_level_monitor(
+        store=store0, initial_amps=18.2, max_amps=0.0, daily_alive_enabled=True
+    )
+    out0 = capsys.readouterr().out
+    assert "MAX_AMPS is not set" in out0
+    mon0.load_stored_baselines()
+    _step(mon0, clock0, 3)
+    for _ in range(24 * 60):
+        clock0.advance_s(60)
+        mon0.update_all()
+    alive0 = [m for m in notif0.messages if m.startswith("Alive.")][0]
+    assert ", MAX_AMPS: not set" in alive0
+    assert len(alive0) <= 160
+
+    # 2) Configured MAX_AMPS=45.0 -> no boot warning & no "MAX_AMPS: not set" in daily SMS
+    store_set = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon_set, clock_set, _, notif_set = _make_level_monitor(
+        store=store_set, initial_amps=18.2, max_amps=45.0, daily_alive_enabled=True
+    )
+    assert "MAX_AMPS is not set" not in capsys.readouterr().out
+    mon_set.load_stored_baselines()
+    for _ in range(24 * 60):
+        clock_set.advance_s(60)
+        mon_set.update_all()
+    alive_set = [m for m in notif_set.messages if m.startswith("Alive.")][0]
+    assert "MAX_AMPS: not set" not in alive_set
+
+    # 3) OBSERVE_ONLY suppresses HIGH_WARN & MAX_AMPS
+    store_obs = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.0, "units": 1, "mode": "level"}}}
+    )
+    mon_obs, clock_obs, sensor_obs, notif_obs = _make_level_monitor(
+        store=store_obs, initial_amps=18.0, max_amps=45.0, observe_only=True, daily_alive_enabled=False
+    )
+    mon_obs.load_stored_baselines()
+    _step(mon_obs, clock_obs, 3)
+    sensor_obs.amps = 50.0
+    _step(mon_obs, clock_obs, 20)
+    assert notif_obs.messages == []
+
+    # 4) Pre-LEARN flush with group_window_seconds=5:
+    #    - STOP_PENDING (< 30s): never emits/flushes a STOP alert when LEARN starts
+    store_f = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 25.0, "units": 1, "mode": "level"}}}
+    )
+    mon_f, clock_f, sensor_f, notif_f = _make_level_monitor(
+        store=store_f, initial_amps=25.0, group_window_seconds=5, daily_alive_enabled=False
+    )
+    mon_f.load_stored_baselines()
+    _step(mon_f, clock_f, 3)
+    sensor_f.amps = 11.3
+    _step(mon_f, clock_f, 10)
+    assert mon_f.slots()[0].machine.state() == STATE_STOP_PENDING
+    mon_f.trigger_learn()
+    assert notif_f.messages == []  # No STOP alert flushed from STOP_PENDING!
+
+    # Confirm out of STOP_PENDING back to RUNNING, then reach STOPPED_ALERTED (buffered in 5s window)
+    _step(mon_f, clock_f, 20)
+    _step(mon_f, clock_f, 5)
+    mon_f.trigger_learn()  # Confirm back to 11.3? Reset by testing fresh drop!
+    notif_f.messages.clear()
+
+    # Drop from 11.3 to 5.0A until exact moment STOPPED_ALERTED enqueues into 5s batch window
+    sensor_f.amps = 5.0
+    while mon_f.slots()[0].machine.state() != STATE_STOPPED_ALERTED:
+        _step(mon_f, clock_f, 1)
+    # Alert is currently sitting inside the 5s batch window (0 SMS sent yet!)
+    assert mon_f.batcher().has_pending() is True
+    assert notif_f.messages == []
+
+    # Press LEARN right now -> confirmed STOPPED_ALERTED SMS MUST flush immediately BEFORE learn window!
+    assert mon_f.trigger_learn() == LearnManager.STATE_LEARNING
+    assert mon_f.batcher().has_pending() is False
+    assert len(notif_f.messages) == 1
+    assert notif_f.messages[0].startswith("ALERT: Current dropped")

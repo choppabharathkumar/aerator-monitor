@@ -45,6 +45,19 @@ class MonitorConfig:
         min_run_amps: float = 1.0,
         level_recover_fraction: float = 0.6,
         level_high_fraction: float = 1.3,
+        high_warn_fraction: float = 1.6,
+        high_warn_seconds: int = 10,
+        high_warn_recover_fraction: float = 1.3,
+        high_warn_recover_seconds: int = 30,
+        high_warn_repeat_minutes: int = 10,
+        high_warn_max_repeats: int = 3,
+        max_amps: float = 0.0,
+        max_amps_seconds: int = 5,
+        max_amps_recover_fraction: float = 0.95,
+        max_amps_recover_seconds: int = 30,
+        max_amps_repeat_minutes: int = 10,
+        max_amps_max_repeats: int = 6,
+        max_amps_recover_cooldown_minutes: int = 10,
         observe_only: bool = False,
     ) -> None:
         self.pond_name = pond_name
@@ -81,6 +94,19 @@ class MonitorConfig:
         self.min_run_amps = float(min_run_amps)
         self.level_recover_fraction = float(level_recover_fraction)
         self.level_high_fraction = float(level_high_fraction)
+        self.high_warn_fraction = float(high_warn_fraction)
+        self.high_warn_seconds = int(high_warn_seconds)
+        self.high_warn_recover_fraction = float(high_warn_recover_fraction)
+        self.high_warn_recover_seconds = int(high_warn_recover_seconds)
+        self.high_warn_repeat_minutes = int(high_warn_repeat_minutes)
+        self.high_warn_max_repeats = int(high_warn_max_repeats)
+        self.max_amps = float(max_amps)
+        self.max_amps_seconds = int(max_amps_seconds)
+        self.max_amps_recover_fraction = float(max_amps_recover_fraction)
+        self.max_amps_recover_seconds = int(max_amps_recover_seconds)
+        self.max_amps_repeat_minutes = int(max_amps_repeat_minutes)
+        self.max_amps_max_repeats = int(max_amps_max_repeats)
+        self.max_amps_recover_cooldown_minutes = int(max_amps_recover_cooldown_minutes)
         self.observe_only = bool(observe_only)
 
     @classmethod
@@ -150,5 +176,18 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
         min_run_amps=ch.get("min_run_amps", getattr(cfg, "MIN_RUN_AMPS", 1.0)),
         level_recover_fraction=getattr(cfg, "LEVEL_RECOVER_FRACTION", 0.6),
         level_high_fraction=getattr(cfg, "LEVEL_HIGH_FRACTION", 1.3),
+        high_warn_fraction=getattr(cfg, "HIGH_WARN_FRACTION", 1.6),
+        high_warn_seconds=getattr(cfg, "HIGH_WARN_SECONDS", 10),
+        high_warn_recover_fraction=getattr(cfg, "HIGH_WARN_RECOVER_FRACTION", 1.3),
+        high_warn_recover_seconds=getattr(cfg, "HIGH_WARN_RECOVER_SECONDS", 30),
+        high_warn_repeat_minutes=getattr(cfg, "HIGH_WARN_REPEAT_MINUTES", 10),
+        high_warn_max_repeats=getattr(cfg, "HIGH_WARN_MAX_REPEATS", 3),
+        max_amps=ch.get("max_amps", getattr(cfg, "MAX_AMPS", 0.0)),
+        max_amps_seconds=getattr(cfg, "MAX_AMPS_SECONDS", 5),
+        max_amps_recover_fraction=getattr(cfg, "MAX_AMPS_RECOVER_FRACTION", 0.95),
+        max_amps_recover_seconds=getattr(cfg, "MAX_AMPS_RECOVER_SECONDS", 30),
+        max_amps_repeat_minutes=getattr(cfg, "MAX_AMPS_REPEAT_MINUTES", 10),
+        max_amps_max_repeats=getattr(cfg, "MAX_AMPS_MAX_REPEATS", 6),
+        max_amps_recover_cooldown_minutes=getattr(cfg, "MAX_AMPS_RECOVER_COOLDOWN_MINUTES", 10),
         observe_only=bool(getattr(cfg, "OBSERVE_ONLY", False)),
     )

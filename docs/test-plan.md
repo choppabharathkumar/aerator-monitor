@@ -130,6 +130,11 @@
 | **AL-16** | `test_level_learn_confirm_timeout_and_rejected_confirm_preserve_alert_and_reminders` | Timeout or unstable 2nd/1st press preserves `STOPPED_ALERTED` and reminder cadence | **PASS** |
 | **AL-17** | `test_level_refuses_min_learn_amps_in_total_loss_and_other_states_and_keeps_refusing_disarmed_fault` | `< MIN_LEARN_AMPS` (0.5 A) refused even during total-loss alert; `DISARMED` and fault refused | **PASS** |
 | **AL-18** | `test_level_state_guard_allows_alert_while_threshold_still_refuses_for_mutation_check` | `"level"` allows alert-state LEARN while `"threshold"` still refuses (verified via mode-guard mutations) | **PASS** |
+| **AL-19** | `test_high_warn_threshold_1_6_and_10s_delay_for_mutation_check` | Exact `1.6*B` (`>`) & `10 s` (`>=`) boundaries (mutation-checked) + ≤160 ASCII check with 3-digit amps | **PASS** |
+| **AL-20** | `test_high_warn_3s_6x_startup_surge_does_not_trigger` | 6× start-up surge lasting 3 s triggers zero high-current warnings | **PASS** |
+| **AL-21** | `test_high_warn_ground_motor_scenario_repeats_recovery_supersedes_mild_and_learn_stops_warnings` | Ground motor (+11 A): 1 warning @ 10 s (supersedes mild notice), 3 repeats @ 10 m, `<1.3*B` 30 s recovery, `LEARN` clears future warnings | **PASS** |
+| **AL-22** | `test_max_amps_ceiling_with_and_without_baseline_repeats_hysteresis_and_mutation_check` | `MAX_AMPS` with/without baseline, `>` limit (`==` safe), 6 repeats, hovering no-flap & `<0.95*MAX_AMPS` 30 s recovery (1/10 min cooldown, mutation-checked) | **PASS** |
+| **AL-23** | `test_max_amps_unset_boot_serial_warning_and_daily_sms_and_observe_only_and_flush_before_learn` | `MAX_AMPS=0.0` boot Serial warning + daily `"MAX_AMPS: not set"`, `OBSERVE_ONLY` suppression, pre-LEARN flush of `STOPPED_ALERTED` only (never `STOP_PENDING`) | **PASS** |
 
 ## 9. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon

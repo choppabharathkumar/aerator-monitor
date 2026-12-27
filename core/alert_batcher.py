@@ -32,10 +32,14 @@ class AlertBatcher:
 
     MAX_SMS_CHARS = 160
     _KIND_ORDER = (
+        "MAX_AMPS",
         "STOPPED",
         "BOOT_OFF",
         "REMINDER",
+        "HIGH_WARN",
         "PARTIAL_RECOVERY",
+        "MAX_AMPS_OK",
+        "HIGH_WARN_OK",
         "RECOVERED",
         "HIGH_CURRENT",
         "OVERLOAD",
@@ -103,6 +107,14 @@ class AlertBatcher:
             return "OK: Aerators {} partial recovery. {}".format(names_csv, self._pond_name)
         if kind == "RECOVERED":
             return "OK: Aerators {} RUNNING again. {}".format(names_csv, self._pond_name)
+        if kind == "MAX_AMPS":
+            return "DANGER: Wires {} above ceiling. {}".format(names_csv, self._pond_name)
+        if kind == "MAX_AMPS_OK":
+            return "OK: Wires {} below ceiling. {}".format(names_csv, self._pond_name)
+        if kind == "HIGH_WARN":
+            return "WARNING: Wires {} current high. {}".format(names_csv, self._pond_name)
+        if kind == "HIGH_WARN_OK":
+            return "OK: Wires {} high current cleared. {}".format(names_csv, self._pond_name)
         if kind == "HIGH_CURRENT":
             return "Wires {} current higher than learned. {}".format(names_csv, self._pond_name)
         if kind == "OVERLOAD":
@@ -113,22 +125,19 @@ class AlertBatcher:
             return "ALERT: Sensor problem on Aerators {}. {}".format(names_csv, self._pond_name)
         return "ALIVE: Aerators {} OK. {}".format(names_csv, self._pond_name)
 
-    def _flush_now(self) -> int:
-        if not self._batches:
-            self._batch_start_ms = None
+    def _flush_kinds(self, items_dict) -> int:
+        if not items_dict:
             return 0
 
         per_kind_msgs = []
         for kind in self._KIND_ORDER:
-            bucket = self._batches.get(kind)
+            bucket = items_dict.get(kind)
             if bucket:
                 per_kind_msgs.append(self._format_group_message(kind, list(bucket.values())))
 
-        for kind, bucket in self._batches.items():
+        for kind, bucket in items_dict.items():
             if kind not in self._KIND_ORDER and bucket:
                 per_kind_msgs.append(self._format_group_message(kind, list(bucket.values())))
-
-        self.clear()
 
         if not per_kind_msgs:
             return 0
@@ -148,6 +157,31 @@ class AlertBatcher:
             self._notifier.send_alert(msg)
             sent += 1
         return sent
+
+    def _flush_now(self) -> int:
+        if not self._batches:
+            self._batch_start_ms = None
+            return 0
+
+        batches = self._batches
+        self.clear()
+        return self._flush_kinds(batches)
+
+    def flush_now(self, kinds=None) -> int:
+        """Immediately flush all pending alerts, or only matching `kinds`."""
+        if not self._batches:
+            return 0
+        if kinds is None:
+            return self._flush_now()
+
+        extracted = {}
+        for k in kinds:
+            bucket = self._batches.pop(k, None)
+            if bucket:
+                extracted[k] = bucket
+        if not self._batches:
+            self._batch_start_ms = None
+        return self._flush_kinds(extracted)
 
     def flush_due(self) -> int:
         """Flush buffered alerts if `group_window_seconds` has elapsed."""

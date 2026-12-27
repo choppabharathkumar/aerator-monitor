@@ -78,6 +78,20 @@ class AeratorStateMachine:
         self._overload_last_sent_ms = None
         self._overload_repeats = 0
 
+        # Level-mode high-current warning (> 1.6 * B for 10 s) & MAX_AMPS ceiling tracking
+        self._high_warn_since_ms = None
+        self._high_warn_active = False
+        self._high_warn_last_sent_ms = None
+        self._high_warn_repeats = 0
+        self._high_warn_recover_since_ms = None
+
+        self._max_amps_since_ms = None
+        self._max_amps_active = False
+        self._max_amps_last_sent_ms = None
+        self._max_amps_repeats = 0
+        self._max_amps_recover_since_ms = None
+        self._max_amps_last_recover_ms = None
+
         # Adaptive level mode tracking
         self._level_total_loss_alerted = False
         self._level_escalation_since_ms = None
@@ -203,8 +217,19 @@ class AeratorStateMachine:
         self._overload_since_ms = None
         self._overload_active = False
         self._overload_repeats = 0
+        self._high_warn_since_ms = None
+        self._high_warn_active = False
+        self._high_warn_repeats = 0
+        self._high_warn_recover_since_ms = None
+        self._max_amps_since_ms = None
+        self._max_amps_active = False
+        self._max_amps_repeats = 0
+        self._max_amps_recover_since_ms = None
         if clear_rate_limit:
             self._overload_last_sent_ms = None
+            self._high_warn_last_sent_ms = None
+            self._max_amps_last_sent_ms = None
+            self._max_amps_last_recover_ms = None
 
     def apply_learned_baseline(
         self,
@@ -501,13 +526,14 @@ class AeratorStateMachine:
             d_avg = (self._day_sum / float(self._day_count)) if self._day_count > 0 else amps
 
             if self._cfg.mode == "level":
+                ceiling_note = ", MAX_AMPS: not set" if self._cfg.max_amps <= 0.0 else ""
                 if self._baseline_amps is not None:
-                    msg = "Alive. Now {:.1f}A, learned {:.1f}A, today min {:.1f} max {:.1f} avg {:.1f}".format(
-                        amps, self._baseline_amps, d_min, d_max, d_avg
+                    msg = "Alive. Now {:.1f}A, learned {:.1f}A, today min {:.1f} max {:.1f} avg {:.1f}{}".format(
+                        amps, self._baseline_amps, d_min, d_max, d_avg, ceiling_note
                     )
                 else:
-                    msg = "Alive. Now {:.1f}A, no baseline, today min {:.1f} max {:.1f} avg {:.1f}".format(
-                        amps, d_min, d_max, d_avg
+                    msg = "Alive. Now {:.1f}A, no baseline, today min {:.1f} max {:.1f} avg {:.1f}{}".format(
+                        amps, d_min, d_max, d_avg, ceiling_note
                     )
             else:
                 alive_title = self._aerator_title() if self._cfg.aerator_name else "Aerator Monitor"
@@ -547,11 +573,129 @@ class AeratorStateMachine:
         else:
             self._boot_diag_active = False
 
+    def _check_max_amps_level(self, amps: float, now: int) -> None:
+        """Level-mode absolute ceiling check (works with or without a baseline)."""
+        limit = self._cfg.max_amps
+        if limit <= 0.0 or self._state == STATE_DISARMED:
+            return
+
+        hold_ms = int(self._cfg.max_amps_seconds) * 1000
+        repeat_ms = int(self._cfg.max_amps_repeat_minutes) * 60000
+        recover_hold_ms = int(self._cfg.max_amps_recover_seconds) * 1000
+        recover_cooldown_ms = int(self._cfg.max_amps_recover_cooldown_minutes) * 60000
+        recover_thresh = limit * self._cfg.max_amps_recover_fraction
+
+        if amps > limit:
+            self._max_amps_recover_since_ms = None
+            if not self._max_amps_active:
+                if self._max_amps_since_ms is None:
+                    self._max_amps_since_ms = now
+                elif self._clock.diff_ms(now, self._max_amps_since_ms) >= hold_ms:
+                    self._max_amps_active = True
+                    self._max_amps_repeats = 0
+                    self._max_amps_last_sent_ms = now
+                    msg = "DANGER: Current {:.1f}A above limit {:.1f}A. Check for overload or short circuit. {}".format(
+                        amps, limit, self._cfg.pond_name
+                    )
+                    self._emit_alert("MAX_AMPS", msg)
+            else:
+                if (
+                    self._max_amps_repeats < self._cfg.max_amps_max_repeats
+                    and self._max_amps_last_sent_ms is not None
+                    and self._clock.diff_ms(now, self._max_amps_last_sent_ms) >= repeat_ms
+                ):
+                    self._max_amps_repeats += 1
+                    self._max_amps_last_sent_ms = now
+                    msg = "DANGER: Current {:.1f}A above limit {:.1f}A. Check for overload or short circuit. {}".format(
+                        amps, limit, self._cfg.pond_name
+                    )
+                    self._emit_alert("MAX_AMPS", msg)
+        else:
+            self._max_amps_since_ms = None
+            if self._max_amps_active:
+                if amps < recover_thresh:
+                    if self._max_amps_recover_since_ms is None:
+                        self._max_amps_recover_since_ms = now
+                    elif self._clock.diff_ms(now, self._max_amps_recover_since_ms) >= recover_hold_ms:
+                        self._max_amps_active = False
+                        self._max_amps_recover_since_ms = None
+                        self._max_amps_repeats = 0
+                        cooldown_ok = (
+                            self._max_amps_last_recover_ms is None
+                            or self._clock.diff_ms(now, self._max_amps_last_recover_ms) >= recover_cooldown_ms
+                        )
+                        if cooldown_ok:
+                            self._max_amps_last_recover_ms = now
+                            msg = "OK: Current {:.1f}A back below limit {:.1f}A. {}".format(
+                                amps, limit, self._cfg.pond_name
+                            )
+                            self._emit_alert("MAX_AMPS_OK", msg)
+                else:
+                    self._max_amps_recover_since_ms = None
+
     def _check_high_current_level(self, amps: float, now: int) -> None:
-        """Send 'Current higher than learned' once/hr when > 1.3 * B for 60 s."""
+        """
+        Level-mode high-current checks:
+        - Strong warning when > 1.6 * B for 10 s (repeats every 10 min, max 3; recovers < 1.3 * B for 30 s).
+        - Supersedes the mild > 1.3 * B (60 s, once/hr) notice for the same event.
+        """
         if self._baseline_amps is None or self._state == STATE_DISARMED:
             return
         b_amps = self._baseline_amps
+        high_warn_thresh = b_amps * self._cfg.high_warn_fraction
+        warn_hold_ms = int(self._cfg.high_warn_seconds) * 1000
+        warn_rec_thresh = b_amps * self._cfg.high_warn_recover_fraction
+        warn_rec_ms = int(self._cfg.high_warn_recover_seconds) * 1000
+        warn_repeat_ms = int(self._cfg.high_warn_repeat_minutes) * 60000
+
+        if amps > high_warn_thresh:
+            self._high_warn_recover_since_ms = None
+            self._overload_since_ms = None
+            self._overload_active = False
+            if not self._high_warn_active:
+                if self._high_warn_since_ms is None:
+                    self._high_warn_since_ms = now
+                elif self._clock.diff_ms(now, self._high_warn_since_ms) >= warn_hold_ms:
+                    self._high_warn_active = True
+                    self._high_warn_repeats = 0
+                    self._high_warn_last_sent_ms = now
+                    msg = "WARNING: Current high {:.1f}A vs normal {:.1f}A. Ground motor on? Press LEARN so aerators stay watched, else check overload. {}".format(
+                        amps, b_amps, self._cfg.pond_name
+                    )
+                    self._emit_alert("HIGH_WARN", msg)
+            else:
+                if (
+                    self._high_warn_repeats < self._cfg.high_warn_max_repeats
+                    and self._high_warn_last_sent_ms is not None
+                    and self._clock.diff_ms(now, self._high_warn_last_sent_ms) >= warn_repeat_ms
+                ):
+                    self._high_warn_repeats += 1
+                    self._high_warn_last_sent_ms = now
+                    msg = "WARNING: Current high {:.1f}A vs normal {:.1f}A. Ground motor on? Press LEARN so aerators stay watched, else check overload. {}".format(
+                        amps, b_amps, self._cfg.pond_name
+                    )
+                    self._emit_alert("HIGH_WARN", msg)
+            return
+
+        self._high_warn_since_ms = None
+        if self._high_warn_active:
+            self._overload_since_ms = None
+            self._overload_active = False
+            if amps < warn_rec_thresh:
+                if self._high_warn_recover_since_ms is None:
+                    self._high_warn_recover_since_ms = now
+                elif self._clock.diff_ms(now, self._high_warn_recover_since_ms) >= warn_rec_ms:
+                    self._high_warn_active = False
+                    self._high_warn_recover_since_ms = None
+                    self._high_warn_repeats = 0
+                    msg = "OK: High current cleared ({:.1f}A, normal {:.1f}A). {}".format(
+                        amps, b_amps, self._cfg.pond_name
+                    )
+                    self._emit_alert("HIGH_WARN_OK", msg)
+            else:
+                self._high_warn_recover_since_ms = None
+            return
+
         high_thresh = b_amps * self._cfg.level_high_fraction
         over_ms = int(self._cfg.overload_seconds) * 1000
         repeat_ms = int(self._cfg.overload_repeat_minutes) * 60000
@@ -660,6 +804,7 @@ class AeratorStateMachine:
 
         if self._cfg.mode == "level":
             self._step_level_mode(amps, now)
+            self._check_max_amps_level(amps, now)
             if self._baseline_amps is not None:
                 self._check_high_current_level(amps, now)
         elif self._baseline_amps is not None:

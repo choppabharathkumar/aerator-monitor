@@ -184,11 +184,18 @@ class LearnManager:
 
         alert_states = (STATE_STOP_PENDING, STATE_STOPPED_ALERTED, STATE_RECOVERY_PENDING)
         self._pre_learn_states = {slots[i].name: slots[i].machine.state() for i in enabled_indices}
+        any_level_alerted = any(
+            slots[i].machine._cfg.mode == "level" and slots[i].machine.state() == STATE_STOPPED_ALERTED
+            for i in enabled_indices
+        )
         any_level_alert = any(
             slots[i].machine._cfg.mode == "level" and slots[i].machine.state() in alert_states
             for i in enabled_indices
         )
-        if not any_level_alert:
+        if any_level_alerted:
+            # Flush already-confirmed STOPPED_ALERTED alerts before entering 20s learn; never flush STOP_PENDING
+            batcher.flush_now(kinds=("STOPPED", "REMINDER"))
+        elif not any_level_alert:
             batcher.clear()
 
         self._samples = {slots[i].name: [] for i in enabled_indices}

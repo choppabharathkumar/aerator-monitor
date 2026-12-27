@@ -119,7 +119,20 @@ ALERT_DROP_AMPS = 2.0           # ~60% of smallest single aerator current (set o
 LARGE_DROP_AMPS = 8.0           # Drop >= 8.0 A adds ground-motor/re-learn hint
 MIN_RUN_AMPS = 1.0              # Floor for total-loss / no-baseline monitoring
 LEVEL_RECOVER_FRACTION = 0.6    # Recover when I >= B - 0.6 * ALERT_DROP_AMPS
-LEVEL_HIGH_FRACTION = 1.3       # Warn once/hr if I > 1.3 * B for 60 s
+LEVEL_HIGH_FRACTION = 1.3       # Mild notice (>1.3x..<=1.6x B for 60 s, once/hr)
+HIGH_WARN_FRACTION = 1.6        # Level-mode high-current warning if I > 1.6 * B
+HIGH_WARN_SECONDS = 10          # Hold 10 s above 1.6 * B before WARNING SMS
+HIGH_WARN_RECOVER_FRACTION = 1.3
+HIGH_WARN_RECOVER_SECONDS = 30
+HIGH_WARN_REPEAT_MINUTES = 10
+HIGH_WARN_MAX_REPEATS = 3
+MAX_AMPS = 0.0                  # Level-mode absolute ceiling (0.0 = disabled; set from breaker/cable rating)
+MAX_AMPS_SECONDS = 5            # Hold 5 s above MAX_AMPS before DANGER SMS
+MAX_AMPS_RECOVER_FRACTION = 0.95 # Hysteresis: must stay < 0.95 * MAX_AMPS for 30 s
+MAX_AMPS_RECOVER_SECONDS = 30
+MAX_AMPS_REPEAT_MINUTES = 10
+MAX_AMPS_MAX_REPEATS = 6
+MAX_AMPS_RECOVER_COOLDOWN_MINUTES = 10
 LEVEL_DAILY_ALIVE_ENABLED = True # Daily min/max/avg summary ON by default in level mode
 
 LEARN_HOLD_SECONDS = 3      # Hold LEARN button (GPIO25) for 3 s to begin learning
