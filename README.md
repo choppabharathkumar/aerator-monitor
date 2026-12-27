@@ -13,6 +13,7 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 - **Phase 1 (Done):** Foundation, pure-Python interfaces (`core/`), Wokwi simulation circuit, and SDLC docs.
 - **Phase 2 (Done):** Pure-Python `MedianFilter` + `AeratorStateMachine`, `pytest` suite, and Wokwi alert/recovery simulation.
 - **Phase 3 (Done):** Real hardware drivers (`AdcCurrentSensor` with 50 Hz RMS + `CALIBRATION_MODE` + sample-rate check/`@micropython.native` fallback, non-blocking `ModemNotifier` for A7670C + `MODEM_TEST_MODE` + experimental `ENABLE_CALL`, optional `TelegramNotifier`) and full hardware documentation.
+- **Adaptive Level Mode (Default Main-Wire Config):** Channel 1 (`GPIO34`) defaults to `"mode": "level"` (`sim_max_amps = 40.0`, Channels 2–4 disabled) with no aerator count in config, ratchet-guarded `LEARN` button, `OBSERVE_ONLY` option, and daily incremental min/max/avg SMS summary.
 - **Next (Day 4–5):** Breadboard & clamp-meter bench testing on real ESP32 + A7670C hardware.
 
 ---
@@ -98,14 +99,14 @@ Copy-Item secrets_example.py secrets.py
    py -m mpremote connect port:rfc2217://localhost:4000 reset
    ```
 
-### What You Should See in Wokwi (4 Pots: A1–A4)
-- Boot banner: `[SMS -> ...] Aerator Monitor online. Signal: N/A. Armed.`
-- Every 1 s: `A1: 5.5A (RUN) | A2: 5.5A (RUN) | A3: 5.5A (RUN) | A4: 5.5A (RUN) | Pond: Pond1`
-- Turn **1 pot** (`A2`) to `0 A` for 30 s + `5 s` grouping window (~38 s total) -> prints `ALERT: Aerator 2 STOPPED. Current 0.0A (normal 5-6A). Off for 30s. Pond1`.
-- Turn **all 4 pots** to `0 A` together -> after ~38 s prints **ONE** grouped SMS: `ALERT: Aerators 1,2,3,4 STOPPED. Pond1`.
-- Turn pots back above `3.0 A` for 10 s + `5 s` grouping -> prints `OK: Aerators 1,2,3,4 RUNNING again. Pond1`.
-- Press the yellow button (`GPIO27`) to toggle `DISARMED` across all 4 channels (1 Hz slow LED blink, pending batches cleared, zero alerts).
-- Hold the green **LEARN button (`GPIO25`) for 3 s** while pots are running to collect a 20 s baseline (`baselines.json`), or test re-learn confirmation when changing by >25%.
+### What You Should See in Wokwi (Default Main-Wire Pot `A1`: 0–40 A)
+- Boot banner: `[SMS -> ...] Aerator Monitor online. Signal: N/A. Armed.` and `No baseline learned. Press LEARN.` (until `baselines.json` has been learned).
+- Every 1 s: `A1: 22.0A (BOOT,NO_BASE) | Pond: Pond1` -> turns to `(RUN)` in ~3 s.
+- Hold the green **LEARN button (`GPIO25`) for 3 s** while the pot is steady (for example `18.2 A`). Wait `20 s` -> prints `Learned 18.2A (initial)`.
+- Turn the pot down by more than `2.0 A` (`ALERT_DROP_AMPS`, e.g., to `14.8 A`) for `30 s` -> prints `ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator may have stopped. Pond1` (or if drop `>= 8.0 A`, adds `"Ground motor off? Press LEARN twice if intended."`; if `< 0.2*B` or `< 1.0 A`, prints `"Power cut, all stopped or sensor unplugged?"`).
+- Turn the pot back above `17.0 A` (`B - 0.6 * 2.0 A`) for `10 s` -> prints `OK: Current normal again (18.2A, normal 18.2A). Was off 1 min. Pond1`.
+- Press the yellow button (`GPIO27`) to toggle `DISARMED` (1 Hz slow LED blink, zero alerts).
+- *(Optional 4-channel mode: set `enabled=True` and `mode="threshold"` on `A1`–`A4` in `config.py` and re-run.)*
 
 ---
 
@@ -150,7 +151,7 @@ py -m mpremote connect COM3 repl
 | **3. Desk Jio Modem Test (Pot or CT)** | `True` or `False` | `True` | `False` | `True` | **Yes** (real phone numbers required) |
 | **4. Real Pond Production Install** | `False` | `True` | `False` | `False` | **Yes** (real phone numbers required) |
 
-*(Optional: keep `ENABLE_CALL = False` unless you have verified VoLTE `AT+CIREG?` on your A7670C; `USE_TELEGRAM = True` also requires real Wi-Fi/Telegram credentials in `secrets.py`.)*
+*(Optional flags: `ENABLE_CALL = False` keeps voice calls off so SMS is always primary; set `OBSERVE_ONLY = True` during trial days to suppress all stop/recovery/high-current alerts and calls while still sending boot/learn messages, daily alive summaries, and hourly Serial min/max lines; `USE_TELEGRAM = True` also requires real Wi-Fi/Telegram credentials in `secrets.py`.)*
 
 ---
 
@@ -176,7 +177,20 @@ py -m mpremote connect COM3 repl
 4. **Unused channels:** Set `"enabled": False` in `CHANNELS`.
 5. **Intentionally off aerator at boot:** Set `"alert_if_off_at_boot": False` for any standby aerator. It stays silently in `BOOT` (no `"OFF since boot"` alert), automatically arms into `RUNNING` as soon as you switch it on, and alerts normally if it later stops.
 
-### Shared-Wire "Learned Baseline" Mode (`units = 1..4`)
+### Adaptive Level Mode (Default Main-Wire Mode) & Farmer Routine
+In `"level"` mode (default on Channel 1 `GPIO34`), there is **no aerator count** in `config.py`. The device remembers your normal total current `B` (in amps) and alerts if current drops by `ALERT_DROP_AMPS` (`2.0 A`, ~60% of one small aerator) or more for `30 s`:
+
+**Plain Farmer Routine (When to Press LEARN):**
+1. **At install or when you ADD an aerator / ground motor:** Switch on all motors you want monitored, wait ~10 s for them to settle, then **hold the green LEARN button (`GPIO25`) for 3 seconds**. After `20 s`, the ESP32 accepts higher baselines automatically and texts you `"Learned 18.2A (was 15.0A, +3.2A)"`.
+2. **When you deliberately SWITCH OFF or REMOVE an aerator / ground motor:** Hold **LEARN for 3 seconds**. If the total drop from your last **confirmed** baseline is more than `ALERT_DROP_AMPS` (`2.0 A`), the ESP32 protects against accidental re-learning by asking `"Learn would LOWER normal from X to Y. Press LEARN again within 30 s to confirm"`. **Press LEARN again within 30 s** to accept the lower baseline (the previous baseline is saved to `.bak`). Even several small lowerings in a row trigger confirmation once cumulative drop exceeds `2.0 A` (ratchet guard).
+3. **Important Limitation:** Make sure **all desired aerators are actually running** when you press LEARN. **An already-stopped aerator at LEARN time is NOT protected**, because the device learns that lower total as the new "normal".
+4. **Other Features in Level Mode:**
+   - **No baseline at boot:** Sends `"No baseline learned. Press LEARN."` and still watches for total power loss (`< MIN_RUN_AMPS`, default `1.0 A`).
+   - **Drop hints:** Drops `>= LARGE_DROP_AMPS` (`8.0 A`) mention `"Ground motor off? Press LEARN twice if intended."`; drops below `0.2 * B` or `MIN_RUN_AMPS` warn `"Power cut, all stopped or sensor unplugged?"`.
+   - **Higher than learned:** Sustained current `> 1.3 * B` for `60 s` sends `"Current higher than learned: X.XA vs B.BA. Press LEARN if this is normal"` (max once per hour).
+   - **Daily Summary:** Enabled by default (`LEVEL_DAILY_ALIVE_ENABLED = True`) — sends `"Alive. Now X.XA, learned B.BA, today min ... max ... avg ..."` every 24 h.
+
+### Shared-Wire "Learned Baseline" Mode (`units = 1..4`, `"threshold"` mode)
 When one CT clamp monitors a shared feeder wire powering 1–4 aerators:
 1. Set `"units"` (1 to 4) in `CHANNELS` inside `config.py`. (**4 aerators on one wire is the practical maximum**, because `0.5 × unit = 12.5%` leaves only a narrow margin above a normal 10–12% voltage sag.)
 2. Switch **all** aerators on that wire **ON**, then hold the **LEARN button (`GPIO25`) for 3 seconds**. The ESP32 suspends alerts, measures for `20 s`, accepts stable (`<= 10%` spread) readings `>= 0.5 A` into `baselines.json`, prints each wire on Serial, and sends a single grouped SMS (splitting automatically if > 160 ASCII chars).

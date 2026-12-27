@@ -110,3 +110,20 @@ On 32-bit ESP32 MicroPython, `time.ticks_ms()` is a 30-bit unsigned counter wrap
 
 ### Why `DISARMED` Clears Timers & Counters and Re-Arms into `BOOT`
 Clearing all timers and counters on `DISARMED` guarantees no stale outage timestamps, partial 30 s timers, or reminder counts carry over after maintenance. Re-arming into `BOOT` ensures that if the technician re-arms the box *before* switching the aerator back on (current already low), the device does not fire an immediate nuisance alert—yet if they forget to switch the aerator on, the `BOOT_GRACE_MINUTES` (10 min) timer catches it safely.
+
+---
+
+## 6. Adaptive Level Mode (`mode="level"`) & Ratchet Guard
+
+When a channel uses `"mode": "level"` (default on Channel 1 `GPIO34`, `sim_max_amps=40.0`, `alert_drop_amps=2.0`, `large_drop_amps=8.0`, `min_run_amps=1.0`), no `units` count is required:
+
+1. **Hysteresis:** With a learned baseline `B`:
+   - `is_degraded` when `filtered_amps < B - ALERT_DROP_AMPS` (held `30 s` -> `STOPPED_ALERTED`).
+   - `is_recovered` when `filtered_amps >= B - 0.6 * ALERT_DROP_AMPS` (3 consecutive readings + `10 s` -> `RUNNING`).
+   - `is_total` when `filtered_amps < 0.2 * B` or `filtered_amps < MIN_RUN_AMPS`. If a partial drop escalates to `is_total` for `30 s`, an immediate total-loss alert is emitted.
+   - Without a learned baseline, `is_degraded = filtered_amps < MIN_RUN_AMPS` (total loss only).
+2. **Ratchet Guard on LEARN:**
+   - Raising baseline (or `(confirmed_baseline - new_baseline) <= ALERT_DROP_AMPS`) commits immediately and advances `confirmed_baseline` upward.
+   - Any single or cumulative lowering where `(confirmed_baseline - new_baseline) > ALERT_DROP_AMPS` does **not** overwrite the active baseline; instead it enters `CONFIRM_PENDING` (`30 s`) and requires a second `LEARN` press to accept and update `confirmed_baseline` (saving a `.bak` copy first).
+3. **High-Current Notice:** `filtered_amps > 1.3 * B` for `60 s` emits `"Current higher than learned: X.XA vs B.BA. Press LEARN if this is normal"` at most once per hour.
+4. **Daily Summary & `OBSERVE_ONLY`:** Daily min/max/avg is tracked with 4 scalar variables (no sample arrays). When `OBSERVE_ONLY = True`, `STOPPED`, `BOOT_OFF`, `REMINDER`, `RECOVERED`, `OVERLOAD`, and `HIGH_CURRENT` alerts (plus voice calls) are suppressed while `ALIVE`, boot/learn SMS, and hourly Serial min/max logs continue normally.

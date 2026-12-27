@@ -127,9 +127,10 @@ class MultiChannelMonitor:
         )
         self._slots.append(slot)
         print(
-            "[Channel] A{} (GPIO{}, {} units) -> {} | run_on={:.1f}A, run_off={:.1f}A, hint={} ({})".format(
+            "[Channel] A{} (GPIO{}, mode={}, {} units) -> {} | run_on={:.1f}A, run_off={:.1f}A, hint={} ({})".format(
                 name,
                 pin,
+                cfg.mode,
                 cfg.units,
                 "ENABLED" if enabled else "DISABLED",
                 cfg.run_on_amps,
@@ -146,12 +147,19 @@ class MultiChannelMonitor:
             return {}
 
         expected_units = {}
+        expected_modes = {}
         for idx in self._enabled_indices:
             slot = self._slots[idx]
             expected_units[slot.name] = slot.machine._cfg.units
+            expected_modes[slot.name] = slot.machine._cfg.mode
 
         raw = self._store.load()
-        valid = validate_loaded_baselines(raw, expected_units, min_learn_amps=self._min_learn_amps)
+        valid = validate_loaded_baselines(
+            raw,
+            expected_units,
+            min_learn_amps=self._min_learn_amps,
+            expected_modes_by_channel=expected_modes,
+        )
         self._learn.seed_stored_baselines(valid)
 
         for idx in self._enabled_indices:
@@ -162,18 +170,20 @@ class MultiChannelMonitor:
                     entry["baseline_amps"],
                     units=entry["units"],
                     reset_to_running=False,
+                    confirmed_baseline_amps=entry.get("confirmed_baseline_amps", entry["baseline_amps"]),
                 )
                 print(
-                    "[BOOT] Wire {} loaded baseline {:.1f}A ({} units)".format(
-                        slot.name, entry["baseline_amps"], entry["units"]
+                    "[BOOT] Wire {} loaded baseline {:.1f}A (mode={}, {} units)".format(
+                        slot.name, entry["baseline_amps"], entry["mode"], entry["units"]
                     )
                 )
         return valid
 
-    def notify_missing_multiunit_baselines(self) -> list:
+    def notify_missing_baselines(self) -> list:
         """
-        Condition 3: At boot, if any enabled channel has `units > 1` and no valid
-        learned baseline, send ONE SMS 'Wire N: no baseline learned. Press LEARN.'
+        At boot:
+        - In "level" mode without baseline: send ONE SMS "No baseline learned. Press LEARN."
+        - In "threshold" mode with units > 1 and no baseline: send "Wire N: no baseline learned. Press LEARN."
         """
         if self._boot_warned_no_baseline:
             return []
@@ -181,12 +191,22 @@ class MultiChannelMonitor:
         warned = []
         for idx in self._enabled_indices:
             slot = self._slots[idx]
-            if slot.machine._cfg.units > 1 and not slot.machine.has_baseline():
-                msg = "Wire {}: no baseline learned. Press LEARN.".format(slot.name)
-                print("[WARN] {}".format(msg))
-                self._notifier.send_alert(msg)
-                warned.append(slot.name)
+            if not slot.machine.has_baseline():
+                if slot.machine._cfg.mode == "level":
+                    msg = "No baseline learned. Press LEARN."
+                    print("[WARN] Wire {}: {}".format(slot.name, msg))
+                    self._notifier.send_alert(msg)
+                    warned.append(slot.name)
+                elif slot.machine._cfg.units > 1:
+                    msg = "Wire {}: no baseline learned. Press LEARN.".format(slot.name)
+                    print("[WARN] {}".format(msg))
+                    self._notifier.send_alert(msg)
+                    warned.append(slot.name)
         return warned
+
+    def notify_missing_multiunit_baselines(self) -> list:
+        """Backward-compatible alias for `notify_missing_baselines()`."""
+        return self.notify_missing_baselines()
 
     def enabled_indices(self):
         return list(self._enabled_indices)
@@ -321,7 +341,10 @@ class MultiChannelMonitor:
                 st = self._SHORT_STATES.get(slot.machine.state(), slot.machine.state())
                 if slot.machine.boot_diag_active():
                     st = "BOOT<{:.1f}A".format(slot.machine.start_threshold())
-                no_base = "|NO_BASE" if (slot.machine._cfg.units > 1 and not slot.machine.has_baseline()) else ""
+                no_base = "|NO_BASE" if (
+                    (slot.machine._cfg.mode == "level" or slot.machine._cfg.units > 1)
+                    and not slot.machine.has_baseline()
+                ) else ""
                 amps_shown = slot.last_raw_amps if self._learn.is_learning() else slot.machine.filtered_amps()
                 parts.append("A{}: {:.1f}A ({}{})".format(slot.name, amps_shown, st, no_base))
         if self._learn.is_learning():

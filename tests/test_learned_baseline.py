@@ -108,7 +108,12 @@ def test_learn_accepted_and_reported_via_sms():
     assert mon.slots()[0].machine.state() == STATE_RUNNING
     assert len(notifier.messages) == 1
     assert notifier.messages[0] == "Learned Wire 1: 15.6A for 3 aerators (5.2A each)"
-    assert store.data["channels"]["1"] == {"baseline_amps": 15.6, "units": 3}
+    assert store.data["channels"]["1"] == {
+        "baseline_amps": 15.6,
+        "confirmed_baseline_amps": 15.6,
+        "units": 3,
+        "mode": "threshold",
+    }
 
 
 def test_learn_sanity_check_warns_above_40_pct_from_expected():

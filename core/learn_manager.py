@@ -1,14 +1,16 @@
 """
-Pure-Python learned baseline manager for shared-wire aerator monitoring.
+Pure-Python learned baseline manager for shared-wire and adaptive level modes.
 
 Handles:
 - Safety refusal if DISARMED or any channel is in alert/fault state
 - Non-blocking LEARN_SECONDS (20 s) sampling across all enabled channels
 - Stability (<= 10% spread) and minimum current (>= 0.5 A) validation
-- Optional expected_unit_amps (> 40%) sanity warning
-- Re-learn safety (> 25% diff from existing baseline requires confirmation within 30 s + .bak backup)
-- Grouped learn SMS (<= 160 ASCII chars per SMS, splits cleanly if longer, never truncates)
-- Atomic persistence via IBaselineStore
+- In "level" mode:
+  * Higher than active baseline (or small lowering <= ALERT_DROP_AMPS) accepts immediately
+  * Ratchet guard: cumulative lowering from the last CONFIRMED baseline > ALERT_DROP_AMPS
+    requires pressing LEARN again within 30 s to confirm, keeping old baseline until confirmed
+- In "threshold" shared-wire mode: > 25% diff requires 30 s confirmation
+- Saves a .bak copy of previous baseline before overwriting; atomic persistence
 """
 
 from core.baseline_store import build_baseline_payload
@@ -70,21 +72,22 @@ class LearnManager:
         self._last_rejections = {}
 
     def state(self) -> str:
-        """Return IDLE, LEARNING, or CONFIRM_PENDING."""
         return self._state
 
     def is_learning(self) -> bool:
-        """Return True while actively collecting 20 s baseline samples."""
         return self._state == self.STATE_LEARNING
 
     def last_rejections(self) -> dict:
-        """Return `{channel_name: reason}` from the latest learn cycle."""
         return dict(self._last_rejections)
 
     def seed_stored_baselines(self, valid_baselines: dict) -> None:
-        """Seed validated baselines loaded at boot."""
         self._stored_baselines = {
-            str(k): {"baseline_amps": float(v["baseline_amps"]), "units": int(v["units"])}
+            str(k): {
+                "baseline_amps": float(v["baseline_amps"]),
+                "confirmed_baseline_amps": float(v.get("confirmed_baseline_amps", v["baseline_amps"])),
+                "units": int(v.get("units", 1)),
+                "mode": str(v.get("mode", "threshold")),
+            }
             for k, v in valid_baselines.items()
         }
 
@@ -107,12 +110,6 @@ class LearnManager:
         return True, ""
 
     def trigger_learn(self, slots, enabled_indices, batcher) -> str:
-        """
-        Handle LEARN button press (or test trigger).
-
-        - If CONFIRM_PENDING (within 30 s): confirms and writes the >25% changed baselines.
-        - Otherwise validates safety guards and starts a 20 s LEARNING window.
-        """
         now = self._clock.now_ms()
 
         if self._state == self.STATE_CONFIRM_PENDING:
@@ -142,7 +139,6 @@ class LearnManager:
         return self._state
 
     def record_sample(self, slot_name: str, amps: float, valid: bool = True) -> None:
-        """Record one sample during an active LEARNING window."""
         if self._state != self.STATE_LEARNING:
             return
         if slot_name not in self._samples:
@@ -152,8 +148,29 @@ class LearnManager:
             return
         self._samples[slot_name].append(float(amps))
 
-    def _log_accepted_and_format_item(self, slot, b_amps: float, units: int) -> dict:
-        """Print per-wire Serial log and return SMS formatting pieces."""
+    def _log_accepted_and_format_item(
+        self,
+        slot,
+        b_amps: float,
+        units: int,
+        old_b=None,
+    ) -> dict:
+        mode = slot.machine._cfg.mode
+        if mode == "level":
+            if old_b is not None:
+                diff = b_amps - float(old_b)
+                single_msg = "Learned {:.1f}A (was {:.1f}A, {:+.1f}A)".format(
+                    b_amps, float(old_b), diff
+                )
+            else:
+                single_msg = "Learned {:.1f}A".format(b_amps)
+            print("[LEARN] {}".format(single_msg))
+            return {
+                "single": single_msg,
+                "warn_text": "",
+                "compact": "W{}:{:.1f}A".format(slot.name, b_amps),
+            }
+
         unit_amps = b_amps / float(units)
         aerator_word = "aerator" if units == 1 else "aerators"
         single_msg = "Learned Wire {}: {:.1f}A for {} {} ({:.1f}A each)".format(
@@ -194,10 +211,6 @@ class LearnManager:
         }
 
     def _emit_learned_sms(self, accepted_items) -> None:
-        """
-        Send ONE grouped SMS when multiple channels are learned together,
-        or split across multiple <=160-char SMS messages without ever truncating.
-        """
         if not accepted_items:
             return
 
@@ -215,7 +228,6 @@ class LearnManager:
                 self._notifier.send_alert(msg)
             return
 
-        # Multiple channels: pack compact items into "Learned ..." messages <= 160 ASCII chars
         prefix = "Learned "
         chunks = []
         current = ""
@@ -248,10 +260,23 @@ class LearnManager:
             if slot is None:
                 continue
             b_amps = item["baseline_amps"]
+            conf_b = item["confirmed_baseline_amps"]
             units = item["units"]
-            self._stored_baselines[name] = {"baseline_amps": b_amps, "units": units}
-            slot.machine.apply_learned_baseline(b_amps, units=units, reset_to_running=True)
-            info = self._log_accepted_and_format_item(slot, b_amps, units)
+            mode = item["mode"]
+            old_b = item.get("old_b")
+            self._stored_baselines[name] = {
+                "baseline_amps": b_amps,
+                "confirmed_baseline_amps": conf_b,
+                "units": units,
+                "mode": mode,
+            }
+            slot.machine.apply_learned_baseline(
+                b_amps,
+                units=units,
+                reset_to_running=True,
+                confirmed_baseline_amps=conf_b,
+            )
+            info = self._log_accepted_and_format_item(slot, b_amps, units, old_b=old_b)
             info["name"] = name
             accepted_items.append(info)
 
@@ -268,6 +293,7 @@ class LearnManager:
         for i in enabled_indices:
             slot = slots[i]
             name = slot.name
+            mode = slot.machine._cfg.mode
             units = max(1, int(slot.machine._cfg.units))
             samples = self._samples.get(name, [])
 
@@ -305,21 +331,82 @@ class LearnManager:
 
             new_b = round(med, 2)
             old_entry = self._stored_baselines.get(name)
-            if old_entry is not None:
-                old_b = float(old_entry["baseline_amps"])
-                if old_b > 0.0 and (abs(new_b - old_b) / old_b) > self._relearn_diff_ratio:
-                    self._pending_confirm[name] = {"baseline_amps": new_b, "units": units}
-                    msg = "New baseline {:.1f}A, old {:.1f}A (Wire {}). Press LEARN again within 30 s to confirm".format(
-                        new_b, old_b, name
-                    )
-                    print("[LEARN] {}".format(msg))
-                    self._notifier.send_alert(msg)
-                    slot.machine.reset_after_learn()
-                    continue
+            old_b = float(old_entry["baseline_amps"]) if old_entry is not None else None
+            conf_b = (
+                float(old_entry.get("confirmed_baseline_amps", old_b))
+                if old_entry is not None
+                else None
+            )
 
-            self._stored_baselines[name] = {"baseline_amps": new_b, "units": units}
-            slot.machine.apply_learned_baseline(new_b, units=units, reset_to_running=True)
-            info = self._log_accepted_and_format_item(slot, new_b, units)
+            if mode == "level":
+                if old_b is not None and conf_b is not None:
+                    # Ratchet guard: measure lowering against the last CONFIRMED baseline
+                    if (conf_b - new_b) > slot.machine._cfg.alert_drop_amps:
+                        self._pending_confirm[name] = {
+                            "baseline_amps": new_b,
+                            "confirmed_baseline_amps": new_b,
+                            "old_b": old_b,
+                            "units": 1,
+                            "mode": "level",
+                        }
+                        msg = "Learn would LOWER normal from {:.1f} to {:.1f}. Press LEARN again within 30 s to confirm".format(
+                            conf_b, new_b
+                        )
+                        print("[LEARN] {}".format(msg))
+                        self._notifier.send_alert(msg)
+                        slot.machine.reset_after_learn()
+                        continue
+                    new_conf = new_b if new_b > conf_b else conf_b
+                else:
+                    new_conf = new_b
+
+                self._stored_baselines[name] = {
+                    "baseline_amps": new_b,
+                    "confirmed_baseline_amps": new_conf,
+                    "units": 1,
+                    "mode": "level",
+                }
+                slot.machine.apply_learned_baseline(
+                    new_b,
+                    units=1,
+                    reset_to_running=True,
+                    confirmed_baseline_amps=new_conf,
+                )
+                info = self._log_accepted_and_format_item(slot, new_b, 1, old_b=old_b)
+                info["name"] = name
+                accepted_items.append(info)
+                continue
+
+            # Standard shared-wire / threshold mode (> 25% diff check)
+            if old_b is not None and old_b > 0.0 and (abs(new_b - old_b) / old_b) > self._relearn_diff_ratio:
+                self._pending_confirm[name] = {
+                    "baseline_amps": new_b,
+                    "confirmed_baseline_amps": new_b,
+                    "old_b": old_b,
+                    "units": units,
+                    "mode": mode,
+                }
+                msg = "New baseline {:.1f}A, old {:.1f}A (Wire {}). Press LEARN again within 30 s to confirm".format(
+                    new_b, old_b, name
+                )
+                print("[LEARN] {}".format(msg))
+                self._notifier.send_alert(msg)
+                slot.machine.reset_after_learn()
+                continue
+
+            self._stored_baselines[name] = {
+                "baseline_amps": new_b,
+                "confirmed_baseline_amps": new_b,
+                "units": units,
+                "mode": mode,
+            }
+            slot.machine.apply_learned_baseline(
+                new_b,
+                units=units,
+                reset_to_running=True,
+                confirmed_baseline_amps=new_b,
+            )
+            info = self._log_accepted_and_format_item(slot, new_b, units, old_b=old_b)
             info["name"] = name
             accepted_items.append(info)
 
@@ -334,7 +421,6 @@ class LearnManager:
             self._state = self.STATE_IDLE
 
     def tick(self, slots, enabled_indices) -> str:
-        """Advance learning completion or confirmation timeout checks."""
         now = self._clock.now_ms()
 
         if self._state == self.STATE_LEARNING:

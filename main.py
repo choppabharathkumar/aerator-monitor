@@ -70,7 +70,7 @@ def _build_channel_sensor(ch: dict, shared_adc_buf):
     pin = ch["pin"]
     name = ch.get("name", "")
     if config.USE_SIM_SENSOR:
-        return SimCurrentSensor(pin=pin, max_amps=config.SIM_MAX_AMPS)
+        return SimCurrentSensor(pin=pin, max_amps=ch.get("sim_max_amps", config.SIM_MAX_AMPS))
 
     from device.adc_current_sensor import AdcCurrentSensor
     return AdcCurrentSensor(
@@ -99,7 +99,7 @@ def _build_notifier(clock: EspClock, secrets_mod):
             tx_pin=config.MODEM_TX_PIN,
             baud=config.MODEM_BAUD,
             pwrkey_pin=config.MODEM_PWRKEY_PIN,
-            enable_call=config.ENABLE_CALL,
+            enable_call=(config.ENABLE_CALL and (not getattr(config, "OBSERVE_ONLY", False))),
             call_ring_seconds=config.CALL_RING_SECONDS,
         )
 
@@ -177,10 +177,13 @@ def main() -> bool:
 
     led.set_mode(monitor.aggregate_led_state())
 
+    if getattr(config, "OBSERVE_ONLY", False):
+        print("[BOOT] OBSERVE_ONLY=True: alerts and calls are suppressed; daily summary active.")
+
     boot_announced = False
     if not config.USE_MODEM:
         monitor.emit_boot_online()
-        monitor.notify_missing_multiunit_baselines()
+        monitor.notify_missing_baselines()
         boot_announced = True
 
     enabled_indices = monitor.enabled_indices()
@@ -229,7 +232,7 @@ def main() -> bool:
             if config.MODEM_TEST_MODE:
                 print("[MODEM_TEST_MODE] Queuing boot test SMS...")
                 notifier.send_alert(banner)
-            monitor.notify_missing_multiunit_baselines()
+            monitor.notify_missing_baselines()
 
         # Start a new sequential channel sweep every SAMPLE_INTERVAL_MS (1000 ms)
         if (not sweep_pending) and clock.diff_ms(now, last_sweep_start_ms) >= config.SAMPLE_INTERVAL_MS:

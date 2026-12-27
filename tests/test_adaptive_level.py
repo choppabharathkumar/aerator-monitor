@@ -1,0 +1,491 @@
+"""
+Comprehensive pytest suite for Adaptive Level Mode ("level"), ratchet guard,
+OBSERVE_ONLY mode, incremental daily min/max/avg, message hints, and mutation checks.
+"""
+
+import config
+from core.interfaces import IBaselineStore
+from core.learn_manager import LearnManager
+from core.monitor_config import MonitorConfig, build_monitor_config
+from core.multi_channel import MultiChannelMonitor
+from core.state_machine import (
+    STATE_BOOT,
+    STATE_RUNNING,
+    STATE_STOPPED_ALERTED,
+    STATE_STOP_PENDING,
+)
+from device.flash_baseline_store import FlashBaselineStore
+from tests.fakes import FakeClock, FakeNotifier, FakeSensor
+
+
+class MemLevelStore(IBaselineStore):
+    """In-memory store recording backups and atomic payloads."""
+
+    def __init__(self, initial=None) -> None:
+        self.data = initial
+        self.backup = None
+
+    def load(self):
+        return self.data
+
+    def save(self, data: dict, create_backup: bool = False) -> bool:
+        if create_backup and self.data is not None:
+            self.backup = dict(self.data)
+        self.data = data
+        return True
+
+
+def _make_level_monitor(
+    store=None,
+    initial_amps: float = 18.2,
+    alert_drop_amps: float = 2.0,
+    large_drop_amps: float = 8.0,
+    min_run_amps: float = 1.0,
+    daily_alive_enabled: bool = True,
+    observe_only: bool = False,
+):
+    clock = FakeClock()
+    notifier = FakeNotifier(signal="21")
+    mon = MultiChannelMonitor(
+        clock=clock,
+        notifier=notifier,
+        pond_name="Pond1",
+        group_window_seconds=0,  # Immediate flush in single main-wire tests
+        baseline_store=store,
+        learn_seconds=20,
+        learn_stability_pct=10.0,
+        min_learn_amps=0.5,
+        relearn_confirm_seconds=30,
+    )
+    sensor = FakeSensor(amps=initial_amps)
+    cfg = MonitorConfig(
+        pond_name="Pond1",
+        aerator_name="1",
+        mode="level",
+        alert_drop_amps=alert_drop_amps,
+        large_drop_amps=large_drop_amps,
+        min_run_amps=min_run_amps,
+        level_recover_fraction=0.6,
+        level_high_fraction=1.3,
+        overload_seconds=60,
+        overload_repeat_minutes=60,
+        daily_alive_enabled=daily_alive_enabled,
+        daily_alive_minutes=1440,
+        observe_only=observe_only,
+    )
+    mon.add_channel("1", 34, True, sensor, cfg)
+    return mon, clock, sensor, notifier
+
+
+def _step(mon: MultiChannelMonitor, clock: FakeClock, seconds: int) -> None:
+    for _ in range(seconds):
+        clock.advance_s(1)
+        mon.update_all()
+
+
+def test_level_learn_up_accepted_immediately_with_bak():
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 15.0,
+                    "confirmed_baseline_amps": 15.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=15.0)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Higher baseline 18.2A -> accepted immediately without confirmation, .bak saved
+    sensor.amps = 18.2
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 18.2
+    assert mon.slots()[0].machine.confirmed_baseline_amps() == 18.2
+    assert store.backup["channels"]["1"]["baseline_amps"] == 15.0
+    assert notifier.messages == ["Learned 18.2A (was 15.0A, +3.2A)"]
+
+
+def test_level_learn_down_confirm_timeout_and_rejection():
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 21.5,
+                    "confirmed_baseline_amps": 21.5,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=21.5)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Case 1: Unstable readings -> rejected cleanly, old baseline untouched
+    mon.trigger_learn()
+    for s in range(20):
+        sensor.amps = 15.0 if (s % 2 == 0) else 22.0
+        _step(mon, clock, 1)
+    assert "unstable" in mon.learn_manager().last_rejections()["1"]
+    assert mon.slots()[0].machine.baseline_amps() == 21.5
+
+    # Case 2: Lower by 3.3A (> ALERT_DROP_AMPS=2.0) -> needs confirmation, timeout keeps 21.5A
+    sensor.amps = 18.2
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    assert mon.slots()[0].machine.baseline_amps() == 21.5
+    assert notifier.messages == [
+        "Learn would LOWER normal from 21.5 to 18.2. Press LEARN again within 30 s to confirm"
+    ]
+
+    _step(mon, clock, 31)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 21.5
+
+    # Case 3: Confirm within 30 s -> saves .bak, applies 18.2A, sends exact diff message
+    notifier.messages.clear()
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    _step(mon, clock, 10)
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 18.2
+    assert store.backup["channels"]["1"]["baseline_amps"] == 21.5
+    assert notifier.messages[-1] == "Learned 18.2A (was 21.5A, -3.3A)"
+
+
+def test_level_ratchet_guard_several_small_learns_confirm_and_timeout():
+    """
+    Condition 1: Cumulative lowering from the last CONFIRMED baseline (> ALERT_DROP_AMPS)
+    must require confirmation even if each single step is <= ALERT_DROP_AMPS.
+    """
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 20.0,
+                    "confirmed_baseline_amps": 20.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=20.0, alert_drop_amps=2.0)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Step 1: small drop 20.0 -> 18.8 (-1.2A <= 2.0A): accepted immediately, confirmed stays 20.0!
+    sensor.amps = 18.8
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 18.8
+    assert mon.slots()[0].machine.confirmed_baseline_amps() == 20.0
+    assert notifier.messages[-1] == "Learned 18.8A (was 20.0A, -1.2A)"
+
+    # Step 2: another small drop 18.8 -> 17.6 (-1.2A single step, but -2.4A from confirmed 20.0!)
+    sensor.amps = 17.6
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    assert mon.slots()[0].machine.baseline_amps() == 18.8  # Kept until confirmed
+    assert "from 20.0 to 17.6" in notifier.messages[-1]
+
+    # Timeout -> stays at 18.8 active / 20.0 confirmed
+    _step(mon, clock, 31)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 18.8
+    assert mon.slots()[0].machine.confirmed_baseline_amps() == 20.0
+
+    # Try again and confirm within 30 s -> updates BOTH active & confirmed to 17.6!
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    _step(mon, clock, 5)
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 17.6
+    assert mon.slots()[0].machine.confirmed_baseline_amps() == 17.6
+
+
+def test_level_ratchet_guard_exact_boundary_for_mutation_check():
+    """Cumulative drop == ALERT_DROP_AMPS (2.0A) accepts directly (> 2.0 triggers confirm)."""
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 20.0,
+                    "confirmed_baseline_amps": 20.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=20.0, alert_drop_amps=2.0)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Exact 2.0A drop (20.0 -> 18.0) -> accepted immediately without confirm
+    sensor.amps = 18.0
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 18.0
+
+    # Further 0.1A drop (cumulative 2.1A from 20.0) -> triggers confirm
+    sensor.amps = 17.9
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+
+
+def test_level_drop_boundary_and_8pct_drop_immunity():
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=18.2, alert_drop_amps=2.0)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+
+    # 8% drop (18.2 * 0.92 = 16.74A) -> stays RUNNING, zero alerts
+    sensor.amps = 16.74
+    _step(mon, clock, 60)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert notifier.messages == []
+
+    # Exact boundary B - ALERT_DROP_AMPS = 16.2A -> stays RUNNING (< required, not <=)
+    sensor.amps = 16.2
+    _step(mon, clock, 60)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert notifier.messages == []
+
+    # Just below boundary (16.1A) -> enters STOP_PENDING
+    sensor.amps = 16.1
+    _step(mon, clock, 5)
+    assert mon.slots()[0].machine.state() == STATE_STOP_PENDING
+
+
+def test_level_30s_delay_exact_boundary_for_mutation_check():
+    """Fires at exact 30,000 ms (>=), not 1s later (>)."""
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=18.2)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    sensor.amps = 14.8
+    while mon.slots()[0].machine.state() != STATE_STOP_PENDING:
+        _step(mon, clock, 1)
+
+    _step(mon, clock, 29)
+    assert mon.slots()[0].machine.state() == STATE_STOP_PENDING
+    assert notifier.messages == []
+
+    _step(mon, clock, 1)
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert len(notifier.messages) == 1
+
+
+def test_level_partial_drop_large_drop_hint_and_recovery():
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=store, initial_amps=18.2, alert_drop_amps=2.0, large_drop_amps=8.0
+    )
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Normal partial drop: 14.8A (drop 3.4A)
+    sensor.amps = 14.8
+    _step(mon, clock, 35)
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0] == "ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator may have stopped. Pond1"
+    assert len(notifier.messages[0]) <= 160
+
+    # Recovery: >= 18.2 - 0.6*2.0 = 17.0A for 10s
+    sensor.amps = 17.2
+    _step(mon, clock, 16)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert len(notifier.messages) == 2
+    assert "OK: Current normal again (17.2A, normal 18.2A)." in notifier.messages[1]
+
+    # Large drop (>= 8.0A, yet >= 0.2*18.2 = 3.64A): 8.2A (drop 10.0A) -> adds Ground motor hint
+    notifier.messages.clear()
+    sensor.amps = 8.2
+    _step(mon, clock, 35)
+    assert len(notifier.messages) == 1
+    msg = notifier.messages[0]
+    assert "Ground motor off? Press LEARN twice if intended." in msg
+    assert len(msg) <= 160
+
+
+def test_level_total_loss_alert():
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=18.2)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    sensor.amps = 0.3
+    _step(mon, clock, 35)
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0] == "ALERT: Current 0.3A, normal 18.2A. Power cut, all stopped or sensor unplugged? Pond1"
+    assert len(notifier.messages[0]) <= 160
+
+
+def test_level_higher_than_learned_notice_and_hourly_limit():
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(store=store, initial_amps=18.2)
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # > 1.3 * 18.2 = 23.66A -> 29.0A for 60s sends notice
+    sensor.amps = 29.0
+    _step(mon, clock, 65)
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0] == "Current higher than learned: 29.0A vs 18.2A. Press LEARN if this is normal"
+
+    # Drop back and spike again within same hour -> max 1/hour!
+    sensor.amps = 18.2
+    _step(mon, clock, 10)
+    sensor.amps = 29.0
+    _step(mon, clock, 120)
+    assert len(notifier.messages) == 1
+
+    # After 1 full hour -> permitted again
+    _step(mon, clock, 60 * 60)
+    assert len(notifier.messages) == 2
+
+
+def test_level_persistence_and_corrupt_file_fallback(tmp_path):
+    fpath = tmp_path / "baselines.json"
+    flash = FlashBaselineStore(str(fpath))
+    mon1, clock1, sensor1, _ = _make_level_monitor(store=flash, initial_amps=18.2)
+    mon1.trigger_learn()
+    _step(mon1, clock1, 20)
+    assert mon1.slots()[0].machine.baseline_amps() == 18.2
+
+    # Reload into fresh monitor
+    mon2, _, _, _ = _make_level_monitor(store=flash, initial_amps=18.2)
+    mon2.load_stored_baselines()
+    assert mon2.slots()[0].machine.baseline_amps() == 18.2
+
+    # Corrupt file -> safe fallback to no baseline
+    fpath.write_text("{corrupt", encoding="utf-8")
+    mon3, _, _, _ = _make_level_monitor(store=flash, initial_amps=18.2)
+    assert mon3.load_stored_baselines() == {}
+    assert mon3.slots()[0].machine.has_baseline() is False
+
+
+def test_level_daily_summary_incremental_min_max_avg():
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=store, initial_amps=18.2, daily_alive_enabled=True
+    )
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Feed min 17.4, max 18.9, and settle at 18.1 over 24h (in 60s chunks for speed)
+    sensor.amps = 17.4
+    _step(mon, clock, 10)
+    sensor.amps = 18.9
+    _step(mon, clock, 10)
+    sensor.amps = 18.1
+    for _ in range(24 * 60 - 20):
+        clock.advance_s(60)
+        mon.update_all()
+
+    # Exact 24h elapsed -> 1 daily summary SMS
+    clock.advance_s(20 * 60)  # Ensure 24h since boot
+    mon.update_all()
+    alive_msgs = [m for m in notifier.messages if m.startswith("Alive.")]
+    assert len(alive_msgs) == 1
+    msg = alive_msgs[0]
+    assert "Now 18.1A, learned 18.2A, today min 17.4 max 18.9 avg " in msg
+    assert len(msg) <= 160
+
+
+def test_level_no_baseline_at_boot_monitors_total_loss_only():
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=MemLevelStore(None), initial_amps=18.0, min_run_amps=1.0, daily_alive_enabled=False
+    )
+    mon.load_stored_baselines()
+    mon.notify_missing_baselines()
+    assert notifier.messages == ["No baseline learned. Press LEARN."]
+
+    # Start running at 18.0A, then drop to 5.0A (partial drop, > MIN_RUN_AMPS=1.0) -> NO alert!
+    _step(mon, clock, 3)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    sensor.amps = 5.0
+    _step(mon, clock, 60)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert len(notifier.messages) == 1
+
+    # Total loss (0.3A < MIN_RUN_AMPS=1.0) -> alerts after 30s!
+    sensor.amps = 0.3
+    _step(mon, clock, 35)
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert len(notifier.messages) == 2
+    assert "Power cut, all stopped or sensor unplugged?" in notifier.messages[1]
+
+
+def test_observe_only_suppresses_alerts_keeps_daily_boot_learn_and_hourly_serial(capsys):
+    store = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 18.2, "units": 1, "mode": "level"}}}
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=store, initial_amps=18.2, daily_alive_enabled=True, observe_only=True
+    )
+    mon.load_stored_baselines()
+    mon.emit_boot_online()
+    assert len(notifier.messages) == 1  # Boot message allowed
+
+    # Learn up -> allowed
+    sensor.amps = 20.0
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert any(m.startswith("Learned ") for m in notifier.messages)
+    pre_count = len(notifier.messages)
+
+    # Trigger total loss & high current -> ALL alerts suppressed in OBSERVE_ONLY!
+    sensor.amps = 0.2
+    _step(mon, clock, 40)
+    sensor.amps = 30.0
+    _step(mon, clock, 70)
+    assert len(notifier.messages) == pre_count  # Zero alerts sent!
+
+    # Hourly min/max printed on Serial
+    sensor.amps = 20.0
+    for _ in range(60):
+        clock.advance_s(60)
+        mon.update_all()
+    out = capsys.readouterr().out
+    assert "[OBSERVE] Wire 1: hourly min" in out
+
+    # Daily summary SMS still sent at 24h!
+    for _ in range(24 * 60):
+        clock.advance_s(60)
+        mon.update_all()
+    assert any(m.startswith("Alive.") for m in notifier.messages)

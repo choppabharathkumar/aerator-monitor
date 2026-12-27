@@ -108,7 +108,25 @@
 | **FS-10** | `test_overload_1_5_and_1_3_boundaries_for_mutation_check` | `1.5*B` (`>`) & `1.3*B` (`<`) boundaries (verified via mutations) | **PASS** |
 | **FS-11** | `test_overload_1_per_hour_limit_exact_boundary_for_mutation_check` | Exact 60 min `>=` boundary (verified via mutation `>=` -> `>`) | **PASS** |
 
-## 8. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
+## 8. Adaptive Level Mode & Observe-Only Results (`tests/test_adaptive_level.py`)
+
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **AL-01** | `test_level_learn_up_accepted_immediately_with_bak` | Learn higher baseline commits immediately, saves `.bak`, formats `"Learned X (was Y, +D)"` | **PASS** |
+| **AL-02** | `test_level_learn_down_confirm_timeout_and_rejection` | Lowering > `ALERT_DROP_AMPS` holds old baseline, asks confirmation, accepts on 2nd press / reverts on 30 s timeout | **PASS** |
+| **AL-03** | `test_level_ratchet_guard_several_small_learns_confirm_and_timeout` | Cumulative small lowerings exceeding `ALERT_DROP_AMPS` vs `confirmed_baseline_amps` trigger confirm & timeout | **PASS** |
+| **AL-04** | `test_level_ratchet_guard_exact_boundary_for_mutation_check` | Exact `== ALERT_DROP_AMPS` ratchet boundary (`>`, verified via mutation `>` -> `>=`) | **PASS** |
+| **AL-05** | `test_level_drop_boundary_and_8pct_drop_immunity` | 8% sag stays `RUNNING`; exact `B - 2.0A` boundary (`<`, verified via mutation `<` -> `<=`) | **PASS** |
+| **AL-06** | `test_level_30s_delay_exact_boundary_for_mutation_check` | Exact `30,000 ms` delay (`>=`, verified via mutation `>=` -> `>`) | **PASS** |
+| **AL-07** | `test_level_partial_drop_large_drop_hint_and_recovery` | Partial drop, `>= 8.0A` ground-motor hint (<160 chars), and `B - 1.2A` 10 s recovery | **PASS** |
+| **AL-08** | `test_level_total_loss_alert` | `< 0.2*B` / `< 1.0A` total-loss alert (`Power cut, all stopped or sensor unplugged?`) | **PASS** |
+| **AL-09** | `test_level_higher_than_learned_notice_and_hourly_limit` | `> 1.3*B` for 60 s notice capped at max 1/hour | **PASS** |
+| **AL-10** | `test_level_persistence_and_corrupt_file_fallback` | Reloads `baseline_amps`, `confirmed_baseline_amps`, `mode`; corrupt JSON falls back safely | **PASS** |
+| **AL-11** | `test_level_daily_summary_incremental_min_max_avg` | 24 h daily summary formats incremental min/max/avg (<160 chars) | **PASS** |
+| **AL-12** | `test_level_no_baseline_at_boot_monitors_total_loss_only` | Missing baseline boot SMS `"No baseline learned. Press LEARN."` and total-loss-only monitoring | **PASS** |
+| **AL-13** | `test_observe_only_suppresses_alerts_keeps_daily_boot_learn_and_hourly_serial` | `OBSERVE_ONLY=True` suppresses all alerts, keeps boot/learn/daily SMS & hourly Serial log | **PASS** |
+
+## 9. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon
 - Real SIMCom A7670C + Jio 4G SMS delivery, `PWRKEY` timing, and VoLTE `ENABLE_CALL` behavior
 - Physical SCT-013 calibration factor tuning against a handheld clamp meter

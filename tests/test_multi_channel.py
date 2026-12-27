@@ -38,8 +38,14 @@ def _make_4ch(
         pond_name="Pond1",
         group_window_seconds=group_window_seconds,
     )
+    _THRESHOLD_CHANNELS = [
+        {"name": "1", "pin": 34, "enabled": True, "mode": "threshold"},
+        {"name": "2", "pin": 35, "enabled": True, "mode": "threshold"},
+        {"name": "3", "pin": 32, "enabled": True, "mode": "threshold"},
+        {"name": "4", "pin": 33, "enabled": True, "mode": "threshold"},
+    ]
     sensors = {}
-    for ch in config.CHANNELS:
+    for ch in _THRESHOLD_CHANNELS:
         name = ch["name"]
         merged = dict(ch)
         if name in overrides:
@@ -76,11 +82,24 @@ def _start_all_running(mon: MultiChannelMonitor, clock: FakeClock, sensors: dict
 
 def test_config_channels_pins_and_defaults():
     assert config.GROUP_WINDOW_SECONDS == 5
+    assert config.ALERT_DROP_AMPS == 2.0
+    assert config.LARGE_DROP_AMPS == 8.0
+    assert config.MIN_RUN_AMPS == 1.0
+    assert config.OBSERVE_ONLY is False
+    assert config.ENABLE_CALL is False
     assert len(config.CHANNELS) == 4
     assert [c["name"] for c in config.CHANNELS] == ["1", "2", "3", "4"]
     assert [c["pin"] for c in config.CHANNELS] == [34, 35, 32, 33]
+
+    # Channel 1 defaults to main-wire adaptive "level" mode (0-40A Wokwi pot); 2-4 disabled
+    assert config.CHANNELS[0]["enabled"] is True
+    assert config.CHANNELS[0]["mode"] == "level"
+    assert config.CHANNELS[0]["sim_max_amps"] == 40.0
+    for c in config.CHANNELS[1:]:
+        assert c["enabled"] is False
+        assert c["mode"] == "threshold"
+
     for c in config.CHANNELS:
-        assert c["enabled"] is True
         assert c["alert_if_off_at_boot"] is True
         mc = build_monitor_config(config, channel_cfg=c)
         assert mc.aerator_name == c["name"]

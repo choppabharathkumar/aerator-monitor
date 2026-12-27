@@ -37,6 +37,7 @@ class AlertBatcher:
         "REMINDER",
         "PARTIAL_RECOVERY",
         "RECOVERED",
+        "HIGH_CURRENT",
         "OVERLOAD",
         "OVERLOAD_OK",
         "SENSOR_FAULT",
@@ -102,6 +103,8 @@ class AlertBatcher:
             return "OK: Aerators {} partial recovery. {}".format(names_csv, self._pond_name)
         if kind == "RECOVERED":
             return "OK: Aerators {} RUNNING again. {}".format(names_csv, self._pond_name)
+        if kind == "HIGH_CURRENT":
+            return "Wires {} current higher than learned. {}".format(names_csv, self._pond_name)
         if kind == "OVERLOAD":
             return "WARNING: Wires {} overloaded. {}".format(names_csv, self._pond_name)
         if kind == "OVERLOAD_OK":

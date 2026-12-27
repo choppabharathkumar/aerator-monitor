@@ -1,5 +1,16 @@
 # Changelog — Aerator Monitor
 
+## [0.7.0] - Adaptive Level Mode, Ratchet Guard & Observe-Only Mode
+### Added
+- `core/state_machine.py` & `core/monitor_config.py`: Adaptive `"level"` mode (`ALERT_DROP_AMPS=2.0`, `LARGE_DROP_AMPS=8.0`, `MIN_RUN_AMPS=1.0`, `LEVEL_RECOVER_FRACTION=0.6`, `LEVEL_HIGH_FRACTION=1.3`), total-loss & large-drop SMS hints, incremental daily min/max/avg summary (`LEVEL_DAILY_ALIVE_ENABLED=True`), hourly `"Current higher than learned"` notice, and `OBSERVE_ONLY` mode (daily/boot/learn SMS + hourly Serial log, zero alerts/calls).
+- `core/learn_manager.py` & `core/baseline_store.py`: Cumulative lowering ratchet guard against `confirmed_baseline_amps`, `.bak` backup on confirmed writes, `"Learn would LOWER normal from X to Y. Press LEARN again within 30 s to confirm"`, and `"Learned X (was Y, +/-D)"`.
+- `tests/test_adaptive_level.py`: 13 tests covering learn up/down confirm/timeout, ratchet guard (multi-step + boundary mutation), 8% drop immunity + exact drop threshold boundary, 30 s delay boundary, large-drop & total-loss hints, high-current hourly notice, persistence/corruption, incremental daily summary, no-baseline total-loss monitoring, and `OBSERVE_ONLY`.
+
+### Changed
+- `config.py`, `diagram.json`, `main.py`: Default Channel 1 (`GPIO34`) set to `"mode": "level"` with `sim_max_amps=40.0` (Channels 2–4 disabled); single main-wire Wokwi pot (`0–40 A`) + buttons + LED.
+- `tests/test_multi_channel.py` & `tests/test_learned_baseline.py`: Isolated threshold-mode tests onto explicit `_THRESHOLD_CHANNELS` config and updated assertions for new `config.py` defaults and `confirmed_baseline_amps`/`mode` store fields.
+- `README.md` & `docs/`: Documented adaptive level mode, farmer LEARN routine, already-stopped aerator limitation, `OBSERVE_ONLY`, and `ENABLE_CALL=False`.
+
 ## [0.6.0] - Fast Start, Threshold Inheritance, Grouped Learn SMS & Overload Warning
 ### Added
 - `core/median_filter.py`: `seed(value)` fills empty buffer in `BOOT` for ~3 s fast start.

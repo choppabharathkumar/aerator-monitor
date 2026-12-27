@@ -53,15 +53,10 @@ RUN_OFF_AMPS = 1.0          # Default stop threshold (must be < RUN_ON_AMPS for 
 RUN_ON_CONSECUTIVE = 3      # Consecutive readings > RUN_ON_AMPS required to enter RUNNING
 
 # ---------------------------------------------------------------------------
-# Multi-Channel Definitions (4 Aerators on ADC1: GPIO34, GPIO35, GPIO32, GPIO33)
-# Channel `name` stays "1".."4"; set optional `label` (e.g. "North") if desired.
-# `units`: aerators on that wire (1..4, practical max 4).
-# `degraded_fraction`: drop fraction of one unit before alerting (default 0.5).
-# `expected_unit_amps`: optional float (e.g. 5.2) to warn if learned unit differs >40%.
-# Optional per-channel threshold overrides (omit or set None to inherit globals):
-#   "run_on_amps": 3.0, "run_off_amps": 2.0, "normal_amps_hint": "5-6A"
-# Set `enabled: False` to ignore unused channels, and `alert_if_off_at_boot: False`
-# for an aerator that is intentionally switched off at boot.
+# Multi-Channel Definitions (Default: Channel 1 Main-Wire Adaptive Level Mode)
+# Channel 1 (GPIO34) monitors the main feeder wire in "level" mode (0-40A pot in Wokwi).
+# Channels 2-4 (GPIO35, 32, 33) are disabled by default; set "enabled": True and
+# "mode": "threshold" (plus optional units/overrides) for multi-channel monitoring.
 # ---------------------------------------------------------------------------
 GROUP_WINDOW_SECONDS = 5    # Batch alerts/recoveries/reminders within 5s into one SMS
 
@@ -71,6 +66,8 @@ CHANNELS = [
         "label": "",
         "pin": 34,
         "enabled": True,
+        "mode": "level",
+        "sim_max_amps": 40.0,
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
@@ -81,7 +78,8 @@ CHANNELS = [
         "name": "2",
         "label": "",
         "pin": 35,
-        "enabled": True,
+        "enabled": False,
+        "mode": "threshold",
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
@@ -92,7 +90,8 @@ CHANNELS = [
         "name": "3",
         "label": "",
         "pin": 32,
-        "enabled": True,
+        "enabled": False,
+        "mode": "threshold",
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
@@ -103,7 +102,8 @@ CHANNELS = [
         "name": "4",
         "label": "",
         "pin": 33,
-        "enabled": True,
+        "enabled": False,
+        "mode": "threshold",
         "units": 1,
         "degraded_fraction": 0.5,
         "expected_unit_amps": None,
@@ -113,21 +113,28 @@ CHANNELS = [
 ]
 
 # ---------------------------------------------------------------------------
-# Learned Baseline & Overload Warning Settings (Shared-Wire Mode)
+# Adaptive Level Mode & Shared-Wire Learned Baseline Settings
 # ---------------------------------------------------------------------------
+ALERT_DROP_AMPS = 2.0           # ~60% of smallest single aerator current (set once)
+LARGE_DROP_AMPS = 8.0           # Drop >= 8.0 A adds ground-motor/re-learn hint
+MIN_RUN_AMPS = 1.0              # Floor for total-loss / no-baseline monitoring
+LEVEL_RECOVER_FRACTION = 0.6    # Recover when I >= B - 0.6 * ALERT_DROP_AMPS
+LEVEL_HIGH_FRACTION = 1.3       # Warn once/hr if I > 1.3 * B for 60 s
+LEVEL_DAILY_ALIVE_ENABLED = True # Daily min/max/avg summary ON by default in level mode
+
 LEARN_HOLD_SECONDS = 3      # Hold LEARN button (GPIO25) for 3 s to begin learning
 LEARN_SECONDS = 20          # Measure every enabled channel for 20 s
 LEARN_STABILITY_PCT = 10.0  # Reject if (max - min) / median * 100 > 10%
 MIN_LEARN_AMPS = 0.5        # Reject if median amps < 0.5 A
 LEARN_SANITY_PCT = 40.0     # Warn if learned unit amps differs >40% from expected_unit_amps
-RELEARN_DIFF_PCT = 25.0     # Require confirmation if new baseline differs >25% from old
+RELEARN_DIFF_PCT = 25.0     # Threshold-mode confirmation if new baseline differs >25%
 RELEARN_CONFIRM_SECONDS = 30
 BASELINE_FILE = "baselines.json"
 
-OVERLOAD_FRACTION = 1.5         # Warning if current > 1.5 * learned baseline
+OVERLOAD_FRACTION = 1.5         # Shared-wire warning if current > 1.5 * learned baseline
 OVERLOAD_RECOVER_FRACTION = 1.3 # Recovery note when current returns < 1.3 * baseline
-OVERLOAD_SECONDS = 60           # Must stay above OVERLOAD_FRACTION * B continuously for 60 s
-OVERLOAD_REPEAT_MINUTES = 60    # At most 1 overload warning SMS per wire per hour
+OVERLOAD_SECONDS = 60           # Must stay above threshold continuously for 60 s
+OVERLOAD_REPEAT_MINUTES = 60    # At most 1 overload/high-current SMS per wire per hour
 OVERLOAD_MAX_REPEATS = 3        # Maximum hourly repeats after initial warning
 
 # ---------------------------------------------------------------------------
@@ -149,6 +156,7 @@ DAILY_ALIVE_MINUTES = 1440  # 24 hours (1440 min)
 # Notifier & Feature Flags (Safe Wokwi defaults)
 # ---------------------------------------------------------------------------
 USE_MODEM = False           # False = print SMS to Serial/REPL; True = send via A7670C
+OBSERVE_ONLY = False        # True = send only daily summary & boot/learn SMS (no alerts/calls)
 CALIBRATION_MODE = False    # True = print raw ADC RMS and Irms every 1 s
 MODEM_TEST_MODE = False     # True = send one test SMS on boot
 ENABLE_CALL = False         # Experimental: place a short ring call after alert (needs VoLTE)
