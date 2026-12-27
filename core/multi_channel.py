@@ -252,18 +252,23 @@ class MultiChannelMonitor:
             return
 
         learning = self._learn.is_learning()
+        confirming = self._learn.state() == LearnManager.STATE_CONFIRM_PENDING
         try:
             raw_amps = slot.sensor.read_amps()
             if not slot.sensor.is_valid():
                 if learning:
                     self._learn.record_sample(slot.name, 0.0, valid=False)
                 else:
+                    if confirming:
+                        self._learn.record_confirm_sample(slot.name, 0.0, valid=False)
                     self._report_sensor_fault(slot, "invalid sample")
                 return
         except Exception as exc:
             if learning:
                 self._learn.record_sample(slot.name, 0.0, valid=False)
             else:
+                if confirming:
+                    self._learn.record_confirm_sample(slot.name, 0.0, valid=False)
                 self._report_sensor_fault(slot, str(exc))
             return
 
@@ -274,6 +279,8 @@ class MultiChannelMonitor:
         if learning:
             self._learn.record_sample(slot.name, raw_amps, valid=True)
         else:
+            if confirming:
+                self._learn.record_confirm_sample(slot.name, raw_amps, valid=True)
             slot.machine.update_with_reading(raw_amps)
 
     def tick_background(self) -> None:

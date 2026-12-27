@@ -67,9 +67,13 @@ class LearnManager:
         self._confirm_start_ms = 0
         self._samples = {}
         self._faults = {}
+        self._confirm_samples = {}
+        self._confirm_faults = {}
+        self._pre_learn_states = {}
         self._pending_confirm = {}
         self._stored_baselines = {}
         self._last_rejections = {}
+        self._batcher = None
 
     def state(self) -> str:
         return self._state
@@ -103,20 +107,71 @@ class LearnManager:
             slot = slots[i]
             if slot.fault_active:
                 return False, "Wire {} has an active sensor fault".format(slot.name)
+            if slot.machine.state() == STATE_DISARMED:
+                return False, "Wire {} is DISARMED".format(slot.name)
             if slot.machine.state() in blocked_states:
-                return False, "Wire {} is in alert/recovery state ({})".format(
-                    slot.name, slot.machine.state()
-                )
+                # Level mode allows LEARN during active alerts/pending states; other modes refuse.
+                if slot.machine._cfg.mode != "level":
+                    return False, "Wire {} is in alert/recovery state ({})".format(
+                        slot.name, slot.machine.state()
+                    )
         return True, ""
+
+    def _validate_confirm_press(self, slots, enabled_indices) -> tuple:
+        """Condition 2: Verify 2nd press is armed, fault-free, >= MIN_LEARN_AMPS and stable."""
+        by_name = {slots[i].name: slots[i] for i in enabled_indices}
+        for name in self._pending_confirm:
+            slot = by_name.get(name)
+            if slot is None:
+                continue
+            if slot.machine.state() == STATE_DISARMED:
+                return False, name, "device is DISARMED"
+            if slot.fault_active or self._confirm_faults.get(name, False):
+                return False, name, "sensor fault during confirm"
+
+            c_samples = self._confirm_samples.get(name, [])
+            if len(c_samples) >= 2:
+                med = _median(c_samples)
+                if med < self._min_learn_amps:
+                    return False, name, "current too low ({:.2f}A < {:.2f}A)".format(
+                        med, self._min_learn_amps
+                    )
+                spread_pct = ((max(c_samples) - min(c_samples)) / med) * 100.0
+                if spread_pct > self._stability_pct:
+                    return False, name, "unstable readings (spread {:.1f}% > {:.1f}%)".format(
+                        spread_pct, self._stability_pct
+                    )
+            elif len(c_samples) == 1:
+                if c_samples[0] < self._min_learn_amps:
+                    return False, name, "current too low ({:.2f}A < {:.2f}A)".format(
+                        c_samples[0], self._min_learn_amps
+                    )
+            elif slot.last_raw_amps is not None and slot.last_raw_amps < self._min_learn_amps:
+                return False, name, "current too low ({:.2f}A < {:.2f}A)".format(
+                    slot.last_raw_amps, self._min_learn_amps
+                )
+        return True, "", ""
 
     def trigger_learn(self, slots, enabled_indices, batcher) -> str:
         now = self._clock.now_ms()
+        self._batcher = batcher
 
         if self._state == self.STATE_CONFIRM_PENDING:
             if self._clock.diff_ms(now, self._confirm_start_ms) <= self._confirm_ms:
+                ok, fail_name, reason = self._validate_confirm_press(slots, enabled_indices)
+                if not ok:
+                    self._last_rejections[fail_name] = reason
+                    print("[LEARN] Wire {} confirm rejected: {}".format(fail_name, reason))
+                    self._pending_confirm = {}
+                    self._confirm_samples = {}
+                    self._confirm_faults = {}
+                    self._state = self.STATE_IDLE
+                    return self._state
                 self._commit_confirmed_baselines(slots, enabled_indices)
                 return self._state
             self._pending_confirm = {}
+            self._confirm_samples = {}
+            self._confirm_faults = {}
             self._state = self.STATE_IDLE
 
         if self._state == self.STATE_LEARNING:
@@ -127,9 +182,19 @@ class LearnManager:
             print("[LEARN] Refused: {}".format(reason))
             return self._state
 
-        batcher.clear()
+        alert_states = (STATE_STOP_PENDING, STATE_STOPPED_ALERTED, STATE_RECOVERY_PENDING)
+        self._pre_learn_states = {slots[i].name: slots[i].machine.state() for i in enabled_indices}
+        any_level_alert = any(
+            slots[i].machine._cfg.mode == "level" and slots[i].machine.state() in alert_states
+            for i in enabled_indices
+        )
+        if not any_level_alert:
+            batcher.clear()
+
         self._samples = {slots[i].name: [] for i in enabled_indices}
         self._faults = {slots[i].name: False for i in enabled_indices}
+        self._confirm_samples = {}
+        self._confirm_faults = {}
         self._last_rejections = {}
         self._learn_start_ms = now
         self._state = self.STATE_LEARNING
@@ -148,22 +213,46 @@ class LearnManager:
             return
         self._samples[slot_name].append(float(amps))
 
+    def record_confirm_sample(self, slot_name: str, amps: float, valid: bool = True) -> None:
+        if self._state != self.STATE_CONFIRM_PENDING:
+            return
+        if slot_name not in self._pending_confirm:
+            return
+        if not valid:
+            self._confirm_faults[slot_name] = True
+            return
+        if slot_name not in self._confirm_samples:
+            self._confirm_samples[slot_name] = []
+        self._confirm_samples[slot_name].append(float(amps))
+
     def _log_accepted_and_format_item(
         self,
         slot,
         b_amps: float,
         units: int,
         old_b=None,
+        alert_cleared: bool = False,
     ) -> dict:
         mode = slot.machine._cfg.mode
         if mode == "level":
-            if old_b is not None:
-                diff = b_amps - float(old_b)
-                single_msg = "Learned {:.1f}A (was {:.1f}A, {:+.1f}A)".format(
-                    b_amps, float(old_b), diff
-                )
+            if alert_cleared:
+                if old_b is not None:
+                    diff = b_amps - float(old_b)
+                    single_msg = "Learned {:.1f}A (was {:.1f}A, {:+.1f}A). Alert cleared. {}".format(
+                        b_amps, float(old_b), diff, slot.pond_name
+                    )
+                else:
+                    single_msg = "Learned {:.1f}A. Alert cleared. {}".format(
+                        b_amps, slot.pond_name
+                    )
             else:
-                single_msg = "Learned {:.1f}A".format(b_amps)
+                if old_b is not None:
+                    diff = b_amps - float(old_b)
+                    single_msg = "Learned {:.1f}A (was {:.1f}A, {:+.1f}A)".format(
+                        b_amps, float(old_b), diff
+                    )
+                else:
+                    single_msg = "Learned {:.1f}A".format(b_amps)
             print("[LEARN] {}".format(single_msg))
             return {
                 "single": single_msg,
@@ -254,7 +343,9 @@ class LearnManager:
 
     def _commit_confirmed_baselines(self, slots, enabled_indices) -> None:
         by_name = {slots[i].name: slots[i] for i in enabled_indices}
+        alert_states = (STATE_STOP_PENDING, STATE_STOPPED_ALERTED, STATE_RECOVERY_PENDING)
         accepted_items = []
+        cleared_any_alert = False
         for name, item in self._pending_confirm.items():
             slot = by_name.get(name)
             if slot is None:
@@ -264,6 +355,12 @@ class LearnManager:
             units = item["units"]
             mode = item["mode"]
             old_b = item.get("old_b")
+            was_in_alert = bool(
+                item.get("was_in_alert", False) or (slot.machine.state() in alert_states)
+            )
+            if mode == "level" and was_in_alert:
+                cleared_any_alert = True
+
             self._stored_baselines[name] = {
                 "baseline_amps": b_amps,
                 "confirmed_baseline_amps": conf_b,
@@ -276,19 +373,33 @@ class LearnManager:
                 reset_to_running=True,
                 confirmed_baseline_amps=conf_b,
             )
-            info = self._log_accepted_and_format_item(slot, b_amps, units, old_b=old_b)
+            info = self._log_accepted_and_format_item(
+                slot,
+                b_amps,
+                units,
+                old_b=old_b,
+                alert_cleared=(mode == "level" and was_in_alert),
+            )
             info["name"] = name
             accepted_items.append(info)
+
+        if cleared_any_alert and self._batcher is not None:
+            self._batcher.clear()
 
         self._save_store(create_backup=True)
         self._emit_learned_sms(accepted_items)
         self._pending_confirm = {}
+        self._confirm_samples = {}
+        self._confirm_faults = {}
+        self._pre_learn_states = {}
         self._state = self.STATE_IDLE
 
     def _finish_learning(self, slots, enabled_indices) -> None:
         accepted_items = []
         had_existing_store = len(self._stored_baselines) > 0
         self._pending_confirm = {}
+        alert_states = (STATE_STOP_PENDING, STATE_STOPPED_ALERTED, STATE_RECOVERY_PENDING)
+        cleared_any_alert = False
 
         for i in enabled_indices:
             slot = slots[i]
@@ -296,19 +407,29 @@ class LearnManager:
             mode = slot.machine._cfg.mode
             units = max(1, int(slot.machine._cfg.units))
             samples = self._samples.get(name, [])
+            was_in_alert = (
+                self._pre_learn_states.get(name) in alert_states
+                or slot.machine.state() in alert_states
+            )
+
+            def _preserve_or_reset() -> None:
+                # Condition 1 & 2: keep active level-mode alert & reminders intact on reject/confirm-pending
+                if mode == "level" and was_in_alert:
+                    return
+                slot.machine.reset_after_learn()
 
             if self._faults.get(name, False):
                 reason = "sensor fault during learn"
                 self._last_rejections[name] = reason
                 print("[LEARN] Wire {} rejected: {}".format(name, reason))
-                slot.machine.reset_after_learn()
+                _preserve_or_reset()
                 continue
 
             if len(samples) < 3:
                 reason = "too few samples ({})".format(len(samples))
                 self._last_rejections[name] = reason
                 print("[LEARN] Wire {} rejected: {}".format(name, reason))
-                slot.machine.reset_after_learn()
+                _preserve_or_reset()
                 continue
 
             med = _median(samples)
@@ -316,7 +437,7 @@ class LearnManager:
                 reason = "current too low ({:.2f}A < {:.2f}A)".format(med, self._min_learn_amps)
                 self._last_rejections[name] = reason
                 print("[LEARN] Wire {} rejected: {}".format(name, reason))
-                slot.machine.reset_after_learn()
+                _preserve_or_reset()
                 continue
 
             spread_pct = ((max(samples) - min(samples)) / med) * 100.0
@@ -326,7 +447,7 @@ class LearnManager:
                 )
                 self._last_rejections[name] = reason
                 print("[LEARN] Wire {} rejected: {}".format(name, reason))
-                slot.machine.reset_after_learn()
+                _preserve_or_reset()
                 continue
 
             new_b = round(med, 2)
@@ -348,17 +469,28 @@ class LearnManager:
                             "old_b": old_b,
                             "units": 1,
                             "mode": "level",
+                            "was_in_alert": was_in_alert,
                         }
-                        msg = "Learn would LOWER normal from {:.1f} to {:.1f}. Press LEARN again within 30 s to confirm".format(
-                            conf_b, new_b
-                        )
+                        self._confirm_samples[name] = []
+                        self._confirm_faults[name] = False
+                        if was_in_alert:
+                            msg = "Learn would LOWER normal from {:.1f} to {:.1f} & clear alert. Press LEARN again within 30 s to confirm".format(
+                                conf_b, new_b
+                            )
+                        else:
+                            msg = "Learn would LOWER normal from {:.1f} to {:.1f}. Press LEARN again within 30 s to confirm".format(
+                                conf_b, new_b
+                            )
                         print("[LEARN] {}".format(msg))
                         self._notifier.send_alert(msg)
-                        slot.machine.reset_after_learn()
+                        _preserve_or_reset()
                         continue
                     new_conf = new_b if new_b > conf_b else conf_b
                 else:
                     new_conf = new_b
+
+                if was_in_alert:
+                    cleared_any_alert = True
 
                 self._stored_baselines[name] = {
                     "baseline_amps": new_b,
@@ -372,7 +504,13 @@ class LearnManager:
                     reset_to_running=True,
                     confirmed_baseline_amps=new_conf,
                 )
-                info = self._log_accepted_and_format_item(slot, new_b, 1, old_b=old_b)
+                info = self._log_accepted_and_format_item(
+                    slot,
+                    new_b,
+                    1,
+                    old_b=old_b,
+                    alert_cleared=was_in_alert,
+                )
                 info["name"] = name
                 accepted_items.append(info)
                 continue
@@ -385,7 +523,10 @@ class LearnManager:
                     "old_b": old_b,
                     "units": units,
                     "mode": mode,
+                    "was_in_alert": False,
                 }
+                self._confirm_samples[name] = []
+                self._confirm_faults[name] = False
                 msg = "New baseline {:.1f}A, old {:.1f}A (Wire {}). Press LEARN again within 30 s to confirm".format(
                     new_b, old_b, name
                 )
@@ -410,6 +551,9 @@ class LearnManager:
             info["name"] = name
             accepted_items.append(info)
 
+        if cleared_any_alert and self._batcher is not None:
+            self._batcher.clear()
+
         if accepted_items:
             self._save_store(create_backup=had_existing_store)
             self._emit_learned_sms(accepted_items)
@@ -418,6 +562,7 @@ class LearnManager:
             self._confirm_start_ms = self._clock.now_ms()
             self._state = self.STATE_CONFIRM_PENDING
         else:
+            self._pre_learn_states = {}
             self._state = self.STATE_IDLE
 
     def tick(self, slots, enabled_indices) -> str:
@@ -431,6 +576,9 @@ class LearnManager:
             if self._clock.diff_ms(now, self._confirm_start_ms) > self._confirm_ms:
                 print("[LEARN] Re-learn confirmation timed out; keeping old baseline.")
                 self._pending_confirm = {}
+                self._confirm_samples = {}
+                self._confirm_faults = {}
+                self._pre_learn_states = {}
                 self._state = self.STATE_IDLE
 
         return self._state

@@ -10,12 +10,16 @@ from core.monitor_config import MonitorConfig, build_monitor_config
 from core.multi_channel import MultiChannelMonitor
 from core.state_machine import (
     STATE_BOOT,
+    STATE_DISARMED,
+    STATE_RECOVERY_PENDING,
     STATE_RUNNING,
     STATE_STOPPED_ALERTED,
     STATE_STOP_PENDING,
 )
 from device.flash_baseline_store import FlashBaselineStore
+from device.modem_notifier import ModemNotifier
 from tests.fakes import FakeClock, FakeNotifier, FakeSensor
+from tests.test_phase3_drivers import FakeUart
 
 
 class MemLevelStore(IBaselineStore):
@@ -489,3 +493,340 @@ def test_observe_only_suppresses_alerts_keeps_daily_boot_learn_and_hourly_serial
         clock.advance_s(60)
         mon.update_all()
     assert any(m.startswith("Alive.") for m in notifier.messages)
+
+
+def _step_with_modem(mon: MultiChannelMonitor, clock: FakeClock, modem: ModemNotifier, seconds: int) -> None:
+    for _ in range(seconds):
+        for _ in range(20):
+            modem.tick()
+            clock.advance_ms(50)
+        mon.update_all()
+
+
+def test_level_learn_during_stop_pending_and_recovery_pending_clears_alert():
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 25.0,
+                    "confirmed_baseline_amps": 25.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=store, initial_amps=25.0, alert_drop_amps=2.0, large_drop_amps=8.0, daily_alive_enabled=False
+    )
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+
+    # Enter STOP_PENDING (drop 4.0A) -> press LEARN during STOP_PENDING
+    sensor.amps = 21.0
+    _step(mon, clock, 10)
+    assert mon.slots()[0].machine.state() == STATE_STOP_PENDING
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    assert "& clear alert" in notifier.messages[-1]
+    assert len(notifier.messages[-1]) <= 160
+
+    # Confirm within 30 s -> returns to RUNNING with alert cleared!
+    _step(mon, clock, 5)
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert mon.slots()[0].machine.baseline_amps() == 21.0
+    assert notifier.messages[-1] == "Learned 21.0A (was 25.0A, -4.0A). Alert cleared. Pond1"
+    assert len(notifier.messages[-1]) <= 160
+
+    # Enter STOPPED_ALERTED -> then RECOVERY_PENDING (at 25.5A) -> immediate learn up during RECOVERY_PENDING
+    notifier.messages.clear()
+    sensor.amps = 15.0
+    _step(mon, clock, 35)
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    sensor.amps = 25.5
+    _step(mon, clock, 5)
+    assert mon.slots()[0].machine.state() == STATE_RECOVERY_PENDING
+
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert mon.slots()[0].machine.baseline_amps() == 25.5
+    assert notifier.messages[-1] == "Learned 25.5A (was 21.0A, +4.5A). Alert cleared. Pond1"
+    assert len(notifier.messages[-1]) <= 160
+
+
+def test_level_learn_during_stopped_alerted_confirm_cancels_reminders_and_sends_to_all_numbers():
+    """Condition 3 + Req 2 & 3: ModemNotifier delivers alert-cleared SMS to ALL configured numbers."""
+    clock = FakeClock()
+    uart = FakeUart()
+
+    def responder(cmd: str) -> str:
+        c = cmd.strip()
+        if c in ("AT", "ATE0", "AT+CMGF=1"):
+            return "\r\nOK\r\n"
+        if c == "AT+CPIN?":
+            return "\r\n+CPIN: READY\r\n\r\nOK\r\n"
+        if c == "AT+CEREG?;+CREG?":
+            return "\r\n+CEREG: 0,1\r\n+CREG: 0,1\r\nOK\r\n"
+        if c == "AT+CSQ":
+            return "\r\n+CSQ: 22,0\r\n\r\nOK\r\n"
+        if c == "AT+CIREG?":
+            return "\r\n+CIREG: 1,1\r\n\r\nOK\r\n"
+        if c.startswith("AT+CMGS="):
+            return "\r\n> "
+        if "\x1a" in cmd:
+            return "\r\n+CMGS: 51\r\n\r\nOK\r\n"
+        return ""
+
+    uart.auto_responder = responder
+    modem = ModemNotifier(
+        clock=clock,
+        numbers=["+919800000001", "+919800000002"],
+        pwrkey_pin=-1,
+        uart=uart,
+    )
+    for _ in range(25):
+        modem.tick()
+        clock.advance_ms(50)
+    assert modem.is_ready() is True
+
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 25.0,
+                    "confirmed_baseline_amps": 25.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon = MultiChannelMonitor(
+        clock=clock,
+        notifier=modem,
+        pond_name="Pond1",
+        group_window_seconds=0,
+        baseline_store=store,
+        learn_seconds=20,
+        learn_stability_pct=10.0,
+        min_learn_amps=0.5,
+        relearn_confirm_seconds=30,
+    )
+    sensor = FakeSensor(amps=25.0)
+    cfg = MonitorConfig(
+        pond_name="Pond1",
+        aerator_name="1",
+        mode="level",
+        alert_drop_amps=2.0,
+        large_drop_amps=8.0,
+        min_run_amps=1.0,
+        remind_every_minutes=10,
+        max_reminders=6,
+        daily_alive_enabled=False,
+    )
+    mon.add_channel("1", 34, True, sensor, cfg)
+    mon.load_stored_baselines()
+    _step_with_modem(mon, clock, modem, 3)
+
+    # Drop to 11.3A -> after 30s sends large-drop alert mentioning LEARN twice
+    sensor.amps = 11.3
+    _step_with_modem(mon, clock, modem, 35)
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert "Press LEARN twice if intended" in "".join(uart.tx_history)
+
+    # Wait 590 s (nearly 10 min, 10s before reminder 1/6 is due), then press LEARN once
+    _step_with_modem(mon, clock, modem, 590)
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step_with_modem(mon, clock, modem, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+
+    # Confirm prompt explains what will happen; channel stays STOPPED_ALERTED and reminder 1/6 STILL fires!
+    _step_with_modem(mon, clock, modem, 5)
+    tx_now = "".join(uart.tx_history)
+    assert "Learn would LOWER normal from 25.0 to 11.3 & clear alert. Press LEARN again within 30 s to confirm" in tx_now
+    assert "REMINDER 1/6" in tx_now
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+
+    # Press LEARN a 2nd time within 30s while steady at 11.3A -> clears alert & texts BOTH numbers!
+    uart.tx_history.clear()
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.state() == STATE_RUNNING
+    assert mon.slots()[0].machine.baseline_amps() == 11.3
+    assert store.backup["channels"]["1"]["baseline_amps"] == 25.0
+
+    # Drain modem queue for both configured numbers
+    _step_with_modem(mon, clock, modem, 15)
+    tx_cleared = "".join(uart.tx_history)
+    expected_sms = "Learned 11.3A (was 25.0A, -13.7A). Alert cleared. Pond1"
+    assert len(expected_sms) <= 160
+    assert 'AT+CMGS="+919800000001"' in tx_cleared
+    assert 'AT+CMGS="+919800000002"' in tx_cleared
+    assert tx_cleared.count(expected_sms) == 2
+
+    # Advance 25 minutes -> zero reminders sent after confirmation!
+    uart.tx_history.clear()
+    _step_with_modem(mon, clock, modem, 25 * 60)
+    assert "REMINDER" not in "".join(uart.tx_history)
+
+
+def test_level_learn_confirm_timeout_and_rejected_confirm_preserve_alert_and_reminders():
+    """Condition 2: Timed-out or rejected confirmation leaves alert & reminders unchanged."""
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 25.0,
+                    "confirmed_baseline_amps": 25.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=store, initial_amps=25.0, alert_drop_amps=2.0, large_drop_amps=8.0, daily_alive_enabled=False
+    )
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Trigger STOPPED_ALERTED at 11.3A
+    sensor.amps = 11.3
+    _step(mon, clock, 35)
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert len(notifier.messages) == 1
+
+    # Case A: Timeout after 1st press -> alert stays STOPPED_ALERTED and REMINDER 1/6 still fires on schedule!
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    _step(mon, clock, 31)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert mon.slots()[0].machine.baseline_amps() == 25.0
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+
+    _step(mon, clock, 600)
+    reminders = [m for m in notifier.messages if "REMINDER" in m]
+    assert len(reminders) == 1
+    assert "REMINDER 1/6" in reminders[0]
+
+    # Case B: Unstable current during CONFIRM_PENDING -> 2nd press rejected, REMINDER 2/6 still fires!
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_CONFIRM_PENDING
+    for s in range(6):
+        sensor.amps = 6.0 if (s % 2 == 0) else 17.0
+        _step(mon, clock, 1)
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+    assert "unstable" in mon.learn_manager().last_rejections()["1"]
+    assert mon.slots()[0].machine.baseline_amps() == 25.0
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+
+    # Stabilize at 11.3A (still degraded) -> REMINDER 2/6 still arrives on schedule
+    sensor.amps = 11.3
+    _step(mon, clock, 600)
+    reminders = [m for m in notifier.messages if "REMINDER" in m]
+    assert len(reminders) == 2
+    assert "REMINDER 2/6" in reminders[1]
+
+    # Case C: Unstable 1st press during STOPPED_ALERTED -> rejected, state & reminders stay intact
+    mon.trigger_learn()
+    for s in range(20):
+        sensor.amps = 6.0 if (s % 2 == 0) else 17.0
+        _step(mon, clock, 1)
+    assert "unstable" in mon.learn_manager().last_rejections()["1"]
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+
+
+def test_level_refuses_min_learn_amps_in_total_loss_and_other_states_and_keeps_refusing_disarmed_fault():
+    """Condition 1 + Req 4: Reject < MIN_LEARN_AMPS (0.5A) in total loss/all states; refuse DISARMED & fault."""
+    store = MemLevelStore(
+        initial={
+            "version": 1,
+            "channels": {
+                "1": {
+                    "baseline_amps": 25.0,
+                    "confirmed_baseline_amps": 25.0,
+                    "units": 1,
+                    "mode": "level",
+                }
+            },
+        }
+    )
+    mon, clock, sensor, notifier = _make_level_monitor(
+        store=store, initial_amps=25.0, min_run_amps=1.0, daily_alive_enabled=False
+    )
+    mon.load_stored_baselines()
+    _step(mon, clock, 3)
+
+    # Trigger total-loss alert at 0.3A (< MIN_LEARN_AMPS=0.5A)
+    sensor.amps = 0.3
+    _step(mon, clock, 35)
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert "Power cut, all stopped or sensor unplugged?" in notifier.messages[-1]
+
+    # Attempt LEARN during total-loss alert -> MUST reject (< 0.5A) and alert + reminders must continue!
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step(mon, clock, 20)
+    assert mon.learn_manager().state() == LearnManager.STATE_IDLE
+    assert "too low" in mon.learn_manager().last_rejections()["1"]
+    assert mon.slots()[0].machine.baseline_amps() == 25.0
+    assert mon.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+
+    _step(mon, clock, 600)
+    assert any("REMINDER 1/6" in m for m in notifier.messages)
+
+    # Active sensor fault -> refused immediately before learning
+    sensor.valid = False
+    _step(mon, clock, 1)
+    assert mon.slots()[0].fault_active is True
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+
+    # Clear fault, then DISARMED -> refused immediately; BOOT at 0.2A -> rejected (< 0.5A)
+    sensor.valid = True
+    sensor.amps = 0.2
+    _step(mon, clock, 1)
+    assert mon.slots()[0].fault_active is False
+    mon.toggle_arm_all()
+    assert mon.slots()[0].machine.state() == STATE_DISARMED
+    assert mon.trigger_learn() == LearnManager.STATE_IDLE
+
+    mon.toggle_arm_all()
+    assert mon.slots()[0].machine.state() == STATE_BOOT
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step(mon, clock, 20)
+    assert "too low" in mon.learn_manager().last_rejections()["1"]
+
+
+def test_level_state_guard_allows_alert_while_threshold_still_refuses_for_mutation_check():
+    """Req 5 & 6: Level mode allows LEARN in alert states; threshold mode still refuses."""
+    # Level mode in STOPPED_ALERTED -> allowed
+    store_lvl = MemLevelStore(
+        initial={"version": 1, "channels": {"1": {"baseline_amps": 20.0, "units": 1, "mode": "level"}}}
+    )
+    mon_lvl, clock_lvl, sensor_lvl, _ = _make_level_monitor(store=store_lvl, initial_amps=20.0)
+    mon_lvl.load_stored_baselines()
+    _step(mon_lvl, clock_lvl, 3)
+    sensor_lvl.amps = 12.0
+    _step(mon_lvl, clock_lvl, 35)
+    assert mon_lvl.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert mon_lvl.trigger_learn() == LearnManager.STATE_LEARNING
+
+    # Threshold mode in STOPPED_ALERTED -> still refused
+    clock_thr = FakeClock()
+    mon_thr = MultiChannelMonitor(clock=clock_thr, notifier=FakeNotifier(), pond_name="Pond1", group_window_seconds=0)
+    sensor_thr = FakeSensor(amps=6.0)
+    cfg_thr = MonitorConfig(pond_name="Pond1", aerator_name="1", mode="threshold", daily_alive_enabled=False)
+    mon_thr.add_channel("1", 34, True, sensor_thr, cfg_thr)
+    _step(mon_thr, clock_thr, 3)
+    sensor_thr.amps = 0.0
+    _step(mon_thr, clock_thr, 35)
+    assert mon_thr.slots()[0].machine.state() == STATE_STOPPED_ALERTED
+    assert mon_thr.trigger_learn() == LearnManager.STATE_IDLE

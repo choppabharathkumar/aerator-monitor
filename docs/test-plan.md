@@ -125,6 +125,11 @@
 | **AL-11** | `test_level_daily_summary_incremental_min_max_avg` | 24 h daily summary formats incremental min/max/avg (<160 chars) | **PASS** |
 | **AL-12** | `test_level_no_baseline_at_boot_monitors_total_loss_only` | Missing baseline boot SMS `"No baseline learned. Press LEARN."` and total-loss-only monitoring | **PASS** |
 | **AL-13** | `test_observe_only_suppresses_alerts_keeps_daily_boot_learn_and_hourly_serial` | `OBSERVE_ONLY=True` suppresses all alerts, keeps boot/learn/daily SMS & hourly Serial log | **PASS** |
+| **AL-14** | `test_level_learn_during_stop_pending_and_recovery_pending_clears_alert` | `"level"` LEARN during `STOP_PENDING` & `RECOVERY_PENDING` commits, clears alert (`"Learned ... Alert cleared. Pond1"`) | **PASS** |
+| **AL-15** | `test_level_learn_during_stopped_alerted_confirm_cancels_reminders_and_sends_to_all_numbers` | Keeps alert/reminders active while confirming; 2nd press sends `"Learned ... Alert cleared."` to all numbers & stops reminders | **PASS** |
+| **AL-16** | `test_level_learn_confirm_timeout_and_rejected_confirm_preserve_alert_and_reminders` | Timeout or unstable 2nd/1st press preserves `STOPPED_ALERTED` and reminder cadence | **PASS** |
+| **AL-17** | `test_level_refuses_min_learn_amps_in_total_loss_and_other_states_and_keeps_refusing_disarmed_fault` | `< MIN_LEARN_AMPS` (0.5 A) refused even during total-loss alert; `DISARMED` and fault refused | **PASS** |
+| **AL-18** | `test_level_state_guard_allows_alert_while_threshold_still_refuses_for_mutation_check` | `"level"` allows alert-state LEARN while `"threshold"` still refuses (verified via mode-guard mutations) | **PASS** |
 
 ## 9. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon

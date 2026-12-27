@@ -1,5 +1,11 @@
 # Changelog — Aerator Monitor
 
+## [0.7.1] - Level-Mode LEARN During Active Alerts (Bug Fix)
+### Fixed
+- `core/learn_manager.py` & `core/multi_channel.py`: Allowed `mode="level"` to run `LEARN` during `STOP_PENDING`, `STOPPED_ALERTED`, and `RECOVERY_PENDING` (while `"threshold"` / `units > 1` modes keep refusing), preserving active alerts and reminders during confirmation, timeout, or rejected attempts.
+- `core/learn_manager.py`: Added live sample/stability/fault/`DISARMED`/`MIN_LEARN_AMPS` validation on the confirmation press (`_validate_confirm_press`) and emitted `"Learned X (was Y, +/-D). Alert cleared. Pond1"` (<= 160 ASCII chars) to all configured numbers when clearing an alert.
+- `tests/test_adaptive_level.py`: Added 5 bug-fix tests (`AL-14`..`AL-18`) covering `STOP_PENDING`/`RECOVERY_PENDING`/`STOPPED_ALERTED` learn & cancel-reminders, both-number `ModemNotifier` SMS delivery, `< MIN_LEARN_AMPS` refusal during total-loss alerts, unstable/timed-out confirm preservation, and mode-guard mutation check.
+
 ## [0.7.0] - Adaptive Level Mode, Ratchet Guard & Observe-Only Mode
 ### Added
 - `core/state_machine.py` & `core/monitor_config.py`: Adaptive `"level"` mode (`ALERT_DROP_AMPS=2.0`, `LARGE_DROP_AMPS=8.0`, `MIN_RUN_AMPS=1.0`, `LEVEL_RECOVER_FRACTION=0.6`, `LEVEL_HIGH_FRACTION=1.3`), total-loss & large-drop SMS hints, incremental daily min/max/avg summary (`LEVEL_DAILY_ALIVE_ENABLED=True`), hourly `"Current higher than learned"` notice, and `OBSERVE_ONLY` mode (daily/boot/learn SMS + hourly Serial log, zero alerts/calls).
