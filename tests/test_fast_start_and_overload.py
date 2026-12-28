@@ -77,7 +77,7 @@ def test_threshold_inheritance_and_boot_printout(monkeypatch, capsys):
     assert cfg2.threshold_source == "overridden"
 
     out = capsys.readouterr().out
-    assert "A1" in out and "(global)" in out
+    assert "MAIN" in out and "(global)" in out
     assert "A2" in out and "(overridden)" in out
 
 

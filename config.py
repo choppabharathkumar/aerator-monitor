@@ -54,15 +54,18 @@ RUN_ON_CONSECUTIVE = 3      # Consecutive readings > RUN_ON_AMPS required to ent
 
 # ---------------------------------------------------------------------------
 # Multi-Channel Definitions (Default: Channel 1 Main-Wire Adaptive Level Mode)
-# Channel 1 (GPIO34) monitors the main feeder wire in "level" mode (0-40A pot in Wokwi).
-# Channels 2-4 (GPIO35, 32, 33) are disabled by default; set "enabled": True and
-# "mode": "threshold" (plus optional units/overrides) for multi-channel monitoring.
+# Channel 1 ("id": "1", optional "name": "MAIN", GPIO34) monitors the main feeder wire
+# in "level" mode (0-40A pot in Wokwi).
+# Channels 2-4 ("id": "2".."4", GPIO35, 32, 33) stay optional and disabled by default
+# (hidden from the status line and summarized at boot). For example, a second clamp
+# on the ground motor wire could use Channel 2 in a later version.
 # ---------------------------------------------------------------------------
 GROUP_WINDOW_SECONDS = 5    # Batch alerts/recoveries/reminders within 5s into one SMS
 
 CHANNELS = [
     {
-        "name": "1",
+        "id": "1",
+        "name": "MAIN",
         "label": "",
         "pin": 34,
         "enabled": True,
@@ -75,7 +78,7 @@ CHANNELS = [
         "alert_if_off_at_boot": True,
     },
     {
-        "name": "2",
+        "id": "2",
         "label": "",
         "pin": 35,
         "enabled": False,
@@ -87,7 +90,7 @@ CHANNELS = [
         "alert_if_off_at_boot": True,
     },
     {
-        "name": "3",
+        "id": "3",
         "label": "",
         "pin": 32,
         "enabled": False,
@@ -99,7 +102,7 @@ CHANNELS = [
         "alert_if_off_at_boot": True,
     },
     {
-        "name": "4",
+        "id": "4",
         "label": "",
         "pin": 33,
         "enabled": False,

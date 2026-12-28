@@ -30,9 +30,11 @@ class ChannelSlot:
         sensor,
         machine: AeratorStateMachine,
         pond_name: str,
+        serial_name: str = "",
     ) -> None:
         self.name = name
         self.label = label
+        self.serial_name = str(serial_name) if serial_name else ""
         self.pin = pin
         self.enabled = enabled
         self.sensor = sensor
@@ -93,7 +95,20 @@ class MultiChannelMonitor:
         )
         self._slots = []
         self._enabled_indices = []
+        self._disabled_count = 0
         self._boot_warned_no_baseline = False
+
+    def _slot_display_name(self, slot: ChannelSlot, single_enabled=None) -> str:
+        eff_serial = slot.serial_name or (
+            slot.machine._cfg.serial_name if slot.machine is not None else ""
+        )
+        if eff_serial:
+            return eff_serial
+        if single_enabled is None:
+            single_enabled = len(self._enabled_indices) == 1
+        if single_enabled and slot.machine is not None and slot.machine._cfg.mode == "level":
+            return "MAIN"
+        return "A{}".format(slot.name)
 
     def add_channel(
         self,
@@ -103,8 +118,9 @@ class MultiChannelMonitor:
         sensor,
         cfg: MonitorConfig,
         label: str = "",
+        serial_name: str = "",
     ) -> ChannelSlot:
-        """Register one channel (disabled channels are stored for status display only)."""
+        """Register one channel (disabled channels are hidden from status & boot lines)."""
         machine = None
         if enabled:
             machine = AeratorStateMachine(
@@ -115,7 +131,10 @@ class MultiChannelMonitor:
                 alert_sink=self._batcher.enqueue,
             )
             self._enabled_indices.append(len(self._slots))
+        else:
+            self._disabled_count += 1
 
+        eff_serial = str(serial_name) if serial_name else cfg.serial_name
         slot = ChannelSlot(
             name=name,
             label=label,
@@ -124,28 +143,36 @@ class MultiChannelMonitor:
             sensor=sensor,
             machine=machine,
             pond_name=cfg.pond_name,
+            serial_name=eff_serial,
         )
         self._slots.append(slot)
-        print(
-            "[Channel] A{} (GPIO{}, mode={}, {} units) -> {} | run_on={:.1f}A, run_off={:.1f}A, hint={} ({})".format(
-                name,
-                pin,
-                cfg.mode,
-                cfg.units,
-                "ENABLED" if enabled else "DISABLED",
-                cfg.run_on_amps,
-                cfg.run_off_amps,
-                cfg.normal_amps_hint,
-                cfg.threshold_source,
-            )
-        )
-        if enabled and cfg.mode == "level" and cfg.max_amps <= 0.0:
+        if enabled:
+            disp = eff_serial or ("MAIN" if cfg.mode == "level" else "A{}".format(name))
             print(
-                "[WARN] A{}: MAX_AMPS is not set (0.0A). Set MAX_AMPS in config.py from main breaker/cable rating.".format(
-                    name
+                "[Channel] {} (GPIO{}, mode={}, {} units) -> ENABLED | run_on={:.1f}A, run_off={:.1f}A, hint={} ({})".format(
+                    disp,
+                    pin,
+                    cfg.mode,
+                    cfg.units,
+                    cfg.run_on_amps,
+                    cfg.run_off_amps,
+                    cfg.normal_amps_hint,
+                    cfg.threshold_source,
                 )
             )
+            if cfg.mode == "level" and cfg.max_amps <= 0.0:
+                print(
+                    "[WARN] {}: MAX_AMPS is not set (0.0A). Set MAX_AMPS in config.py from main breaker/cable rating.".format(
+                        disp
+                    )
+                )
         return slot
+
+    def log_disabled_channels(self) -> int:
+        """Print a single boot line summarizing hidden disabled channels."""
+        if self._disabled_count > 0:
+            print("Disabled channels hidden: {}".format(self._disabled_count))
+        return self._disabled_count
 
     def load_stored_baselines(self) -> dict:
         """Load & validate baselines from `IBaselineStore` and apply to matching channels."""
@@ -179,8 +206,8 @@ class MultiChannelMonitor:
                     confirmed_baseline_amps=entry.get("confirmed_baseline_amps", entry["baseline_amps"]),
                 )
                 print(
-                    "[BOOT] Wire {} loaded baseline {:.1f}A (mode={}, {} units)".format(
-                        slot.name, entry["baseline_amps"], entry["mode"], entry["units"]
+                    "[BOOT] {} loaded baseline {:.1f}A (mode={}, {} units)".format(
+                        self._slot_display_name(slot), entry["baseline_amps"], entry["mode"], entry["units"]
                     )
                 )
         return valid
@@ -200,12 +227,12 @@ class MultiChannelMonitor:
             if not slot.machine.has_baseline():
                 if slot.machine._cfg.mode == "level":
                     msg = "No baseline learned. Press LEARN."
-                    print("[WARN] Wire {}: {}".format(slot.name, msg))
+                    print("[WARN] {}: {}".format(self._slot_display_name(slot), msg))
                     self._notifier.send_alert(msg)
                     warned.append(slot.name)
                 elif slot.machine._cfg.units > 1:
                     msg = "Wire {}: no baseline learned. Press LEARN.".format(slot.name)
-                    print("[WARN] {}".format(msg))
+                    print("[WARN] {}: no baseline learned. Press LEARN.".format(self._slot_display_name(slot)))
                     self._notifier.send_alert(msg)
                     warned.append(slot.name)
         return warned
@@ -244,7 +271,8 @@ class MultiChannelMonitor:
 
     def _report_sensor_fault(self, slot: ChannelSlot, reason: str) -> None:
         title = "Aerator {} ({})".format(slot.name, slot.label) if slot.label else "Aerator {}".format(slot.name)
-        print("[WARN] Sensor problem on {}: {}".format(title, reason))
+        serial_title = self._slot_display_name(slot)
+        print("[WARN] Sensor problem on {}: {}".format(serial_title, reason))
         slot.fault_active = True
         if not slot.fault_reported:
             slot.fault_reported = True
@@ -343,13 +371,14 @@ class MultiChannelMonitor:
         return STATE_RUNNING
 
     def format_status_line(self) -> str:
-        """Format a single-line summary covering all 4 channels for Serial."""
+        """Format a single-line Serial summary covering only ENABLED channels."""
         parts = []
-        for slot in self._slots:
-            if not slot.enabled:
-                parts.append("A{}: OFF".format(slot.name))
-            elif slot.fault_active:
-                parts.append("A{}: FAULT".format(slot.name))
+        single_enabled = len(self._enabled_indices) == 1
+        for idx in self._enabled_indices:
+            slot = self._slots[idx]
+            disp = self._slot_display_name(slot, single_enabled=single_enabled)
+            if slot.fault_active:
+                parts.append("{}: FAULT".format(disp))
             else:
                 st = self._SHORT_STATES.get(slot.machine.state(), slot.machine.state())
                 if slot.machine.boot_diag_active():
@@ -359,7 +388,7 @@ class MultiChannelMonitor:
                     and not slot.machine.has_baseline()
                 ) else ""
                 amps_shown = slot.last_raw_amps if self._learn.is_learning() else slot.machine.filtered_amps()
-                parts.append("A{}: {:.1f}A ({}{})".format(slot.name, amps_shown, st, no_base))
+                parts.append("{}: {:.1f}A ({}{})".format(disp, amps_shown, st, no_base))
         if self._learn.is_learning():
             parts.append("LEARNING")
         parts.append("Pond: {}".format(self._pond_name))

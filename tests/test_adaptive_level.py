@@ -1156,3 +1156,139 @@ def test_max_amps_unset_boot_serial_warning_and_daily_sms_and_observe_only_and_f
     assert mon_f.batcher().has_pending() is False
     assert len(notif_f.messages) == 1
     assert notif_f.messages[0].startswith("ALERT: Current dropped")
+
+
+def test_cosmetic_main_status_line_suffixes_and_hidden_disabled_boot_lines(capsys):
+    """Cosmetic Req 1-3 & Cond 2: MAIN status line, suffixes, hidden disabled boot summary, SMS unchanged."""
+    clock = FakeClock()
+    notifier = FakeNotifier(signal="21")
+    store = MemLevelStore(None)
+    mon = MultiChannelMonitor(
+        clock=clock,
+        notifier=notifier,
+        pond_name="Pond1",
+        group_window_seconds=0,
+        baseline_store=store,
+        learn_seconds=20,
+    )
+    sensors = {}
+    for ch in config.CHANNELS:
+        enabled = bool(ch["enabled"])
+        sensor = FakeSensor(amps=20.5) if enabled else None
+        cfg = build_monitor_config(config, channel_cfg=ch)
+        mon.add_channel(
+            name=cfg.aerator_name,
+            pin=ch["pin"],
+            enabled=enabled,
+            sensor=sensor,
+            cfg=cfg,
+            label=ch.get("label", ""),
+            serial_name=cfg.serial_name,
+        )
+        if sensor is not None:
+            sensors[cfg.aerator_name] = sensor
+
+    assert mon.log_disabled_channels() == 3
+    boot_out = capsys.readouterr().out
+    assert "[Channel] MAIN (GPIO34, mode=level" in boot_out
+    assert "Disabled channels hidden: 3" in boot_out
+    assert "DISABLED" not in boot_out
+    assert "GPIO35" not in boot_out
+
+    # Missing baseline -> SMS text unchanged; status shows MAIN + NO_BASE suffix (no A2/A3/A4 OFF)
+    mon.notify_missing_baselines()
+    assert notifier.messages == ["No baseline learned. Press LEARN."]
+    _step(mon, clock, 1)
+    status_boot = mon.format_status_line()
+    assert status_boot == "MAIN: 20.5A (BOOT|NO_BASE) | Pond: Pond1"
+
+    # After 3s -> RUNNING with NO_BASE
+    _step(mon, clock, 2)
+    assert mon.format_status_line() == "MAIN: 20.5A (RUN|NO_BASE) | Pond: Pond1"
+
+    # LEARNING suffix kept on MAIN line
+    assert mon.trigger_learn() == LearnManager.STATE_LEARNING
+    _step(mon, clock, 1)
+    assert mon.format_status_line() == "MAIN: 20.5A (RUN|NO_BASE) | LEARNING | Pond: Pond1"
+
+    # Finish 20s learn -> baseline learned ("1" key), status becomes clean MAIN: 20.5A (RUN)
+    _step(mon, clock, 19)
+    assert mon.format_status_line() == "MAIN: 20.5A (RUN) | Pond: Pond1"
+    assert "1" in store.data["channels"]
+
+    # Sensor fault suffix on MAIN, SMS text still says "Aerator 1"
+    notifier.messages.clear()
+    sensors["1"].valid = False
+    _step(mon, clock, 1)
+    assert mon.format_status_line() == "MAIN: FAULT | Pond: Pond1"
+    assert notifier.messages[-1] == "ALERT: Sensor problem on Aerator 1. Pond1"
+
+    # BOOT<X.XA suffix kept on MAIN line (stuck in BOOT > 30s with current > 0.3A)
+    sensors["1"].valid = True
+    sensors["1"].amps = 1.1
+    mon.slots()[0].machine.force_rearm()
+    _step(mon, clock, 32)
+    assert mon.format_status_line() == "MAIN: 1.1A (BOOT<19.3A) | Pond: Pond1"
+
+
+def test_baseline_legacy_numeric_keys_load_unchanged_and_custom_channel_name(tmp_path, capsys):
+    """Condition 1: Existing baselines.json with keys '1'..'4' loads & saves unchanged; multi-channel uses 'A1/A2' or custom 'name'."""
+    fpath = tmp_path / "baselines.json"
+    legacy_payload = {
+        "version": 1,
+        "channels": {
+            "1": {
+                "baseline_amps": 18.2,
+                "confirmed_baseline_amps": 18.2,
+                "units": 1,
+                "mode": "level",
+            }
+        },
+    }
+    flash = FlashBaselineStore(str(fpath))
+    assert flash.save(legacy_payload) is True
+
+    clock = FakeClock()
+    notifier = FakeNotifier(signal="21")
+    mon = MultiChannelMonitor(clock=clock, notifier=notifier, pond_name="Pond1", baseline_store=flash)
+    ch1 = dict(config.CHANNELS[0])
+    cfg1 = build_monitor_config(config, channel_cfg=ch1)
+    s1 = FakeSensor(amps=18.2)
+    mon.add_channel(cfg1.aerator_name, 34, True, s1, cfg1, serial_name=cfg1.serial_name)
+
+    loaded = mon.load_stored_baselines()
+    assert "1" in loaded
+    assert loaded["1"]["baseline_amps"] == 18.2
+    assert mon.slots()[0].machine.baseline_amps() == 18.2
+    out = capsys.readouterr().out
+    assert "[BOOT] MAIN loaded baseline 18.2A" in out
+
+    # Learning saves back under key "1" (never "MAIN")
+    s1.amps = 19.5
+    mon.trigger_learn()
+    _step(mon, clock, 20)
+    reloaded = flash.load()
+    assert "1" in reloaded["channels"]
+    assert reloaded["channels"]["1"]["baseline_amps"] == 19.5
+
+    # Multi-channel: Ch1 named "MAIN" + Ch2 unnamed ("A2") -> status shows "MAIN: ... | A2: ... | Pond: Pond1"
+    clock2 = FakeClock()
+    mon2 = MultiChannelMonitor(clock=clock2, notifier=FakeNotifier(), pond_name="Pond1")
+    ch2 = dict(config.CHANNELS[1])
+    ch2["enabled"] = True
+    cfg2 = build_monitor_config(config, channel_cfg=ch2)
+    mon2.add_channel(cfg1.aerator_name, 34, True, FakeSensor(20.0), cfg1, serial_name=cfg1.serial_name)
+    mon2.add_channel(cfg2.aerator_name, 35, True, FakeSensor(5.0), cfg2, serial_name=cfg2.serial_name)
+    _step(mon2, clock2, 3)
+    st2 = mon2.format_status_line()
+    assert st2 == "MAIN: 20.0A (RUN|NO_BASE) | A2: 5.0A (RUN) | Pond: Pond1"
+
+    # Multi-channel unnamed threshold channels -> keep A1/A2 labels
+    clock3 = FakeClock()
+    mon3 = MultiChannelMonitor(clock=clock3, notifier=FakeNotifier(), pond_name="Pond1")
+    ch1_thr = {"id": "1", "pin": 34, "enabled": True, "mode": "threshold"}
+    ch2_thr = {"id": "2", "pin": 35, "enabled": True, "mode": "threshold"}
+    mon3.add_channel("1", 34, True, FakeSensor(5.0), build_monitor_config(config, ch1_thr))
+    mon3.add_channel("2", 35, True, FakeSensor(5.0), build_monitor_config(config, ch2_thr))
+    _step(mon3, clock3, 3)
+    assert mon3.format_status_line() == "A1: 5.0A (RUN) | A2: 5.0A (RUN) | Pond: Pond1"

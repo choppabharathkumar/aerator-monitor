@@ -1,5 +1,11 @@
 # Changelog — Aerator Monitor
 
+## [0.7.3] - Cosmetic Status Line & Boot Output Cleanup
+### Changed
+- `config.py`, `core/monitor_config.py`, `main.py`: Added stable internal `"id"` (`"1"`..`"4"`) matching `baselines.json` keys and optional `"name"` (default `"MAIN"` for Channel 1 level mode) used for Serial/status lines while keeping SMS wording unchanged.
+- `core/multi_channel.py` & `core/state_machine.py`: Serial status line now shows enabled channels only (e.g. `"MAIN: 20.5A (RUN) | Pond: Pond1"` for single level channel, `"A1/A2/..."` when >1 channel enabled, keeping `NO_BASE`, `LEARNING`, `BOOT<X.XA`, `FAULT` suffixes). Boot prints list only enabled channels plus `"Disabled channels hidden: <N>"`.
+- `README.md`, `tests/test_multi_channel.py`, `tests/test_fast_start_and_overload.py`, `tests/test_adaptive_level.py`: Documented optional future Channel 2 ground-motor clamp; updated status/boot assertions and added `AL-24` & `AL-25` (including legacy `baselines.json` load compatibility).
+
 ## [0.7.2] - Level-Mode High-Current Warning, `MAX_AMPS` Ceiling & Pre-Learn Alert Flush
 ### Added
 - `config.py` & `core/monitor_config.py`: `HIGH_WARN_FRACTION=1.6`, `HIGH_WARN_SECONDS=10`, `HIGH_WARN_RECOVER_FRACTION=1.3`, `HIGH_WARN_RECOVER_SECONDS=30`, `HIGH_WARN_REPEAT_MINUTES=10`, `HIGH_WARN_MAX_REPEATS=3`, `MAX_AMPS=0.0`, `MAX_AMPS_SECONDS=5`, `MAX_AMPS_RECOVER_FRACTION=0.95`, `MAX_AMPS_RECOVER_SECONDS=30`, `MAX_AMPS_REPEAT_MINUTES=10`, `MAX_AMPS_MAX_REPEATS=6`, `MAX_AMPS_RECOVER_COOLDOWN_MINUTES=10`.

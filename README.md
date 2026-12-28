@@ -99,14 +99,15 @@ Copy-Item secrets_example.py secrets.py
    py -m mpremote connect port:rfc2217://localhost:4000 reset
    ```
 
-### What You Should See in Wokwi (Default Main-Wire Pot `A1`: 0–40 A)
+### What You Should See in Wokwi (Default Main-Wire Pot `MAIN`: 0–40 A)
+- Boot lines list only enabled channels (`[Channel] MAIN (GPIO34, mode=level, 1 units) -> ENABLED ...`), followed by `Disabled channels hidden: 3`.
 - Boot banner: `[SMS -> ...] Aerator Monitor online. Signal: N/A. Armed.` and `No baseline learned. Press LEARN.` (until `baselines.json` has been learned).
-- Every 1 s: `A1: 22.0A (BOOT,NO_BASE) | Pond: Pond1` -> turns to `(RUN)` in ~3 s.
-- Hold the green **LEARN button (`GPIO25`) for 3 s** while the pot is steady (for example `18.2 A`). Wait `20 s` -> prints `Learned 18.2A (initial)`.
+- Every 1 s: `MAIN: 20.5A (BOOT|NO_BASE) | Pond: Pond1` -> turns to `MAIN: 20.5A (RUN|NO_BASE) | Pond: Pond1` in ~3 s (`MAIN: 20.5A (RUN) | Pond: Pond1` after `LEARN`).
+- Hold the green **LEARN button (`GPIO25`) for 3 s** while the pot is steady (for example `18.2 A`). Wait `20 s` -> prints `Learned 18.2A`.
 - Turn the pot down by more than `2.0 A` (`ALERT_DROP_AMPS`, e.g., to `14.8 A`) for `30 s` -> prints `ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator may have stopped. Pond1` (or if drop `>= 8.0 A`, adds `"Ground motor off? Press LEARN twice if intended."`; if `< 0.2*B` or `< 1.0 A`, prints `"Power cut, all stopped or sensor unplugged?"`).
 - Turn the pot back above `17.0 A` (`B - 0.6 * 2.0 A`) for `10 s` -> prints `OK: Current normal again (18.2A, normal 18.2A). Was off 1 min. Pond1`.
 - Press the yellow button (`GPIO27`) to toggle `DISARMED` (1 Hz slow LED blink, zero alerts).
-- *(Optional 4-channel mode: set `enabled=True` and `mode="threshold"` on `A1`–`A4` in `config.py` and re-run.)*
+- *(Optional channels 2–4 stay disabled in `config.py` and hidden at boot/status. For example, a second CT clamp on the ground-motor wire could use Channel 2 in a later version; multi-channel setups display `A1`, `A2`, ... or custom per-channel `"name"` labels.)*
 
 ---
 

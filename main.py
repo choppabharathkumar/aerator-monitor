@@ -151,14 +151,17 @@ def main() -> bool:
         enabled = bool(ch.get("enabled", True))
         sensor = _build_channel_sensor(ch, shared_adc_buf) if enabled else None
         ch_cfg = build_monitor_config(config, channel_cfg=ch)
+        ch_id = ch_cfg.aerator_name or str(ch.get("id") or ch.get("name") or "1")
         monitor.add_channel(
-            name=ch["name"],
+            name=ch_id,
             pin=ch["pin"],
             enabled=enabled,
             sensor=sensor,
             cfg=ch_cfg,
             label=ch.get("label", ""),
+            serial_name=ch_cfg.serial_name,
         )
+    monitor.log_disabled_channels()
 
     monitor.load_stored_baselines()
 

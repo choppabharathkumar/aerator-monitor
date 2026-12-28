@@ -88,7 +88,8 @@ def test_config_channels_pins_and_defaults():
     assert config.OBSERVE_ONLY is False
     assert config.ENABLE_CALL is False
     assert len(config.CHANNELS) == 4
-    assert [c["name"] for c in config.CHANNELS] == ["1", "2", "3", "4"]
+    assert [c["id"] for c in config.CHANNELS] == ["1", "2", "3", "4"]
+    assert config.CHANNELS[0]["name"] == "MAIN"
     assert [c["pin"] for c in config.CHANNELS] == [34, 35, 32, 33]
 
     # Channel 1 defaults to main-wire adaptive "level" mode (0-40A Wokwi pot); 2-4 disabled
@@ -102,7 +103,8 @@ def test_config_channels_pins_and_defaults():
     for c in config.CHANNELS:
         assert c["alert_if_off_at_boot"] is True
         mc = build_monitor_config(config, channel_cfg=c)
-        assert mc.aerator_name == c["name"]
+        assert mc.aerator_name == c["id"]
+        assert mc.serial_name == c.get("name", "")
         assert mc.run_on_amps == config.RUN_ON_AMPS
         assert mc.run_off_amps == config.RUN_OFF_AMPS
         assert mc.normal_amps_hint == config.NORMAL_AMPS_HINT
@@ -181,8 +183,13 @@ def test_per_channel_thresholds():
     assert "ALERT: Aerator 2 STOPPED." in notifier.messages[0]
 
 
-def test_disabled_channel_is_ignored():
+def test_disabled_channel_is_ignored(capsys):
     mon, clock, sensors, notifier = _make_4ch(disabled={"3"})
+    hidden = mon.log_disabled_channels()
+    boot_out = capsys.readouterr().out
+    assert hidden == 1
+    assert "Disabled channels hidden: 1" in boot_out
+    assert "DISABLED" not in boot_out
     assert "3" not in sensors
     assert mon.enabled_indices() == [0, 1, 3]
     _start_all_running(mon, clock, sensors, 5.5)
@@ -193,7 +200,10 @@ def test_disabled_channel_is_ignored():
 
     assert len(notifier.messages) == 1
     assert notifier.messages[0] == "ALERT: Aerators 1,2,4 STOPPED. Pond1"
-    assert "A3: OFF" in mon.format_status_line()
+    status = mon.format_status_line()
+    assert "A3" not in status
+    assert "OFF" not in status
+    assert "A1:" in status and "A2:" in status and "A4:" in status
 
 
 def test_grouped_reminders_and_grouped_recovery():

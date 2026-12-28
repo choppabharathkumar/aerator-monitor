@@ -507,9 +507,10 @@ class AeratorStateMachine:
 
         if self._cfg.observe_only and self._clock.diff_ms(now, self._last_hourly_log_ms) >= 60 * 60000:
             self._last_hourly_log_ms = now
+            serial_label = self._cfg.serial_name or self._wire_title()
             print(
                 "[OBSERVE] {}: hourly min {:.1f}A, max {:.1f}A (now {:.1f}A)".format(
-                    self._wire_title(), self._hr_min, self._hr_max, amps
+                    serial_label, self._hr_min, self._hr_max, amps
                 )
             )
             self._hr_min = None
@@ -564,9 +565,9 @@ class AeratorStateMachine:
                 or self._clock.diff_ms(now, self._last_boot_diag_ms) >= 60000
             ):
                 self._last_boot_diag_ms = now
-                ch_label = self._cfg.aerator_name or "1"
+                ch_label = self._cfg.serial_name or ("Channel {}".format(self._cfg.aerator_name or "1"))
                 print(
-                    "Channel {}: BOOT, current {:.1f}A is below start level {:.1f}A".format(
+                    "{}: BOOT, current {:.1f}A is below start level {:.1f}A".format(
                         ch_label, amps, start_level
                     )
                 )

@@ -135,6 +135,8 @@
 | **AL-21** | `test_high_warn_ground_motor_scenario_repeats_recovery_supersedes_mild_and_learn_stops_warnings` | Ground motor (+11 A): 1 warning @ 10 s (supersedes mild notice), 3 repeats @ 10 m, `<1.3*B` 30 s recovery, `LEARN` clears future warnings | **PASS** |
 | **AL-22** | `test_max_amps_ceiling_with_and_without_baseline_repeats_hysteresis_and_mutation_check` | `MAX_AMPS` with/without baseline, `>` limit (`==` safe), 6 repeats, hovering no-flap & `<0.95*MAX_AMPS` 30 s recovery (1/10 min cooldown, mutation-checked) | **PASS** |
 | **AL-23** | `test_max_amps_unset_boot_serial_warning_and_daily_sms_and_observe_only_and_flush_before_learn` | `MAX_AMPS=0.0` boot Serial warning + daily `"MAX_AMPS: not set"`, `OBSERVE_ONLY` suppression, pre-LEARN flush of `STOPPED_ALERTED` only (never `STOP_PENDING`) | **PASS** |
+| **AL-24** | `test_cosmetic_main_status_line_suffixes_and_hidden_disabled_boot_lines` | `MAIN: X.XA (RUN)` single status line, `"Disabled channels hidden: 3"` boot line, `NO_BASE`/`LEARNING`/`BOOT<X.XA`/`FAULT` suffixes kept, SMS wording unchanged | **PASS** |
+| **AL-25** | `test_baseline_legacy_numeric_keys_load_unchanged_and_custom_channel_name` | Pre-change `baselines.json` key `"1"` loads/saves unchanged with `"id": "1", "name": "MAIN"`; multi-channel `A1/A2` vs custom `"name"` formatting | **PASS** |
 
 ## 9. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon

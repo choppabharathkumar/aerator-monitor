@@ -27,6 +27,7 @@ class MonitorConfig:
         daily_alive_minutes: int = 1440,
         aerator_name: str = "",
         aerator_label: str = "",
+        serial_name: str = "",
         alert_if_off_at_boot: bool = True,
         units: int = 1,
         degraded_fraction: float = 0.5,
@@ -76,6 +77,7 @@ class MonitorConfig:
         self.daily_alive_minutes = daily_alive_minutes
         self.aerator_name = aerator_name
         self.aerator_label = aerator_label
+        self.serial_name = str(serial_name) if serial_name else ""
         self.alert_if_off_at_boot = alert_if_off_at_boot
         self.units = int(units)
         self.degraded_fraction = float(degraded_fraction)
@@ -134,6 +136,13 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
     source = "overridden" if (has_on or has_off or has_hint) else "global"
 
     mode = ch.get("mode", "threshold")
+    ch_id = ch.get("id") or ch.get("name") or ""
+    if "id" in ch:
+        serial_name = ch.get("name") or ""
+    else:
+        raw_name = ch.get("name") or ""
+        serial_name = "" if (not raw_name or str(raw_name).isdigit()) else str(raw_name)
+
     if "daily_alive_enabled" in ch and ch["daily_alive_enabled"] is not None:
         daily_enabled = bool(ch["daily_alive_enabled"])
     elif mode == "level":
@@ -156,8 +165,9 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
         recovery_seconds=cfg.RECOVERY_SECONDS,
         daily_alive_enabled=daily_enabled,
         daily_alive_minutes=cfg.DAILY_ALIVE_MINUTES,
-        aerator_name=ch.get("name", ""),
+        aerator_name=ch_id,
         aerator_label=ch.get("label", ""),
+        serial_name=serial_name,
         alert_if_off_at_boot=ch.get("alert_if_off_at_boot", True),
         units=ch.get("units", 1),
         degraded_fraction=ch.get("degraded_fraction", 0.5),
