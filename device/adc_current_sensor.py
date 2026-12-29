@@ -16,7 +16,13 @@ import time
 from machine import ADC, Pin
 
 from core.interfaces import ICurrentSensor
-from core.rms_math import compute_ac_rms_mv, mv_rms_to_amps
+from core.rms_math import (
+    analyze_clipping,
+    compute_ac_rms_mv,
+    compute_min_window_samples,
+    mv_rms_to_amps,
+    validate_ct_config,
+)
 
 try:
     import micropython
@@ -70,14 +76,40 @@ class AdcCurrentSensor(ICurrentSensor):
         calibration_mode: bool = False,
         shared_buf=None,
         channel_name: str = "",
+        ct_type: str = "current_output",
+        ct_fullscale_amps: float = 30.0,
+        ct_fullscale_volts: float = 1.0,
+        max_amps: float = 0.0,
+        clip_tol_pct: float = 2.0,
+        clip_share_pct: float = 2.0,
+        min_samples_per_cycle: float = 20.0,
     ) -> None:
+        self._ct_type = str(ct_type)
         self._ct_ratio = float(ct_ratio)
         self._burden_ohms = float(burden_ohms)
+        self._ct_fullscale_amps = float(ct_fullscale_amps)
+        self._ct_fullscale_volts = float(ct_fullscale_volts)
         self._cal_factor = float(cal_factor)
         self._mains_freq_hz = int(mains_freq_hz)
         self._cycles = int(cycles)
         self._calibration_mode = bool(calibration_mode)
         self._channel_name = channel_name
+        self._clip_tol_pct = float(clip_tol_pct)
+        self._clip_share_pct = float(clip_share_pct)
+        self._min_samples_per_cycle = float(min_samples_per_cycle)
+
+        clip_warn = validate_ct_config(
+            ct_type=self._ct_type,
+            ct_ratio=self._ct_ratio,
+            burden_ohms=self._burden_ohms,
+            ct_fullscale_amps=self._ct_fullscale_amps,
+            ct_fullscale_volts=self._ct_fullscale_volts,
+            cal_factor=self._cal_factor,
+            max_amps=max_amps,
+            clip_tol_pct=self._clip_tol_pct,
+        )
+        if clip_warn:
+            print(clip_warn)
 
         self._window_us = int((1000000.0 / self._mains_freq_hz) * self._cycles)
         self._adc = ADC(Pin(pin))
@@ -90,15 +122,22 @@ class AdcCurrentSensor(ICurrentSensor):
         self._max_len = len(self._buf)
 
         self._use_native = False
+        self._baseline_sps = None
         self._last_samples = 0
         self._last_sps = 0.0
         self._last_samples_per_cycle = 0.0
         self._last_dc_mv = 0.0
         self._last_vrms_mv = 0.0
         self._last_irms = 0.0
+        self._last_valid = False
+        self._last_fault_reason = ""
         self._checked_speed = False
 
         self._report_capabilities()
+
+    def fault_reason(self) -> str:
+        """Return short description of last sample validity problem, if any."""
+        return self._last_fault_reason
 
     def _report_capabilities(self) -> None:
         ver = getattr(sys.implementation, "version", ("?", "?", "?"))
@@ -218,6 +257,20 @@ class AdcCurrentSensor(ICurrentSensor):
                         sps, per_cycle
                     )
                 )
+            self._baseline_sps = sps
+
+        min_needed = compute_min_window_samples(
+            cycles=self._cycles,
+            min_per_cycle=self._min_samples_per_cycle,
+            measured_sps=self._baseline_sps,
+            window_us=self._window_us,
+        )
+        saturated, _, clip_pct = analyze_clipping(
+            self._buf,
+            count,
+            tol_pct=self._clip_tol_pct,
+            share_pct=self._clip_share_pct,
+        )
 
         dc_mv, vrms_mv = compute_ac_rms_mv(self._buf, count)
         irms = mv_rms_to_amps(
@@ -225,6 +278,9 @@ class AdcCurrentSensor(ICurrentSensor):
             ct_ratio=self._ct_ratio,
             burden_ohms=self._burden_ohms,
             cal_factor=self._cal_factor,
+            ct_type=self._ct_type,
+            ct_fullscale_amps=self._ct_fullscale_amps,
+            ct_fullscale_volts=self._ct_fullscale_volts,
         )
 
         self._last_samples = count
@@ -234,9 +290,23 @@ class AdcCurrentSensor(ICurrentSensor):
         self._last_vrms_mv = vrms_mv
         self._last_irms = round(irms, 2)
 
+        if count < min_needed:
+            self._last_valid = False
+            self._last_fault_reason = "too few samples ({} < {})".format(count, min_needed)
+        elif saturated:
+            self._last_valid = False
+            self._last_fault_reason = "sensor saturated ({:.1f}% clipped)".format(clip_pct)
+        else:
+            self._last_valid = True
+            self._last_fault_reason = ""
+
         if self._calibration_mode:
             method = "native" if self._use_native else "standard"
-            ch_tag = "ch=A{} | ".format(self._channel_name) if self._channel_name else ""
+            if self._channel_name:
+                ch_label = "A{}".format(self._channel_name) if str(self._channel_name).isdigit() else str(self._channel_name)
+                ch_tag = "ch={} | ".format(ch_label)
+            else:
+                ch_tag = ""
             print(
                 "[CAL] {}method={} | n={} ({:.0f} sps, {:.1f}/cyc) | DC={:.1f} mV | Vrms={:.2f} mV | Irms={:.2f} A".format(
                     ch_tag, method, count, sps, per_cycle, dc_mv, vrms_mv, self._last_irms
@@ -246,5 +316,5 @@ class AdcCurrentSensor(ICurrentSensor):
         return self._last_irms
 
     def is_valid(self) -> bool:
-        """Valid whenever at least 10 samples were captured in the window."""
-        return (not self._checked_speed) or (self._last_samples >= 10)
+        """Valid only if sample count >= dynamic minimum and ADC is not saturated."""
+        return self._last_valid

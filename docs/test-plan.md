@@ -138,7 +138,18 @@
 | **AL-24** | `test_cosmetic_main_status_line_suffixes_and_hidden_disabled_boot_lines` | `MAIN: X.XA (RUN)` single status line, `"Disabled channels hidden: 3"` boot line, `NO_BASE`/`LEARNING`/`BOOT<X.XA`/`FAULT` suffixes kept, SMS wording unchanged | **PASS** |
 | **AL-25** | `test_baseline_legacy_numeric_keys_load_unchanged_and_custom_channel_name` | Pre-change `baselines.json` key `"1"` loads/saves unchanged with `"id": "1", "name": "MAIN"`; multi-channel `A1/A2` vs custom `"name"` formatting | **PASS** |
 
-## 9. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
+## 9. Reliability Hardening Results (`tests/test_hardening.py`)
+
+| ID | Test Function | Requirement Verified | Result |
+|----|---------------|----------------------|--------|
+| **RH-01** | `test_modem_3_hour_outage_retains_critical_alerts_and_sends_consolidated_recovery_sms` | 3-hour outage retains critical alerts, reconnects cleanly, sends 1 consolidated recovery status SMS | **PASS** |
+| **RH-02** | `test_modem_queue_coalescing_priority_eviction_backoff_and_rx_buffer_cap` | Coalescing `(kind, channel)`, P3 protection, `(5s, 15s, 60s, 5m, 10m)` backoff, `MAX_RX_BUF=1024` noise cap | **PASS** |
+| **RH-03** | `test_baseline_save_failure_retains_in_memory_alerts_once_retries_and_shows_unsaved` | Unsaved flash warning sent once, RAM baseline kept, `|UNSAVED` badge, auto-cleared on 60 s retry | **PASS** |
+| **RH-04** | `test_sensor_fault_debounce_recovery_and_one_per_hour_cap` | 3-sample fault debounce, 5-sample `OK: Sensor recovered`, max 1 fault SMS/hr on flapping | **PASS** |
+| **RH-05** | `test_ct_config_validation_voltage_output_clipping_and_min_samples` | `voltage_output` math, invalid `CT_TYPE` boot refusal, `MAX_AMPS` clip warning, 2% saturation, 1st-read & dynamic min samples | **PASS** |
+| **RH-06** | `test_boot_sms_reset_reason_and_level_boot_grace_60s_restart_during_alert` | `Reset: <reason>` banner, `BOOT_SMS` flag, 60 s `"level"` boot grace on restart mid-alert | **PASS** |
+
+## 10. Untested on Real Hardware (Pending Day 4–5 Bench Testing)
 - Real ESP32 `AdcCurrentSensor` sample rate measurement & `ADC.read_uv()` on physical silicon
 - Real SIMCom A7670C + Jio 4G SMS delivery, `PWRKEY` timing, and VoLTE `ENABLE_CALL` behavior
 - Physical SCT-013 calibration factor tuning against a handheld clamp meter

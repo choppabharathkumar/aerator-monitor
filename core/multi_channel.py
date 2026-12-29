@@ -3,7 +3,7 @@ Pure-Python multi-channel coordinator for up to 4 independent aerators/shared wi
 """
 
 from core.alert_batcher import AlertBatcher
-from core.baseline_store import validate_loaded_baselines
+from core.baseline_store import is_valid_baseline_payload, validate_loaded_baselines
 from core.interfaces import IBaselineStore, IClock, INotifier
 from core.learn_manager import LearnManager
 from core.monitor_config import MonitorConfig
@@ -42,6 +42,10 @@ class ChannelSlot:
         self.pond_name = pond_name
         self.fault_active = False
         self.fault_reported = False
+        self.fault_streak = 0
+        self.valid_streak = 0
+        self.fault_last_sms_ms = None
+        self.fault_reason_text = ""
         self.last_raw_amps = 0.0
 
 
@@ -70,12 +74,23 @@ class MultiChannelMonitor:
         learn_sanity_pct: float = 40.0,
         relearn_diff_pct: float = 25.0,
         relearn_confirm_seconds: int = 30,
+        fault_debounce_samples: int = 3,
+        fault_recover_samples: int = 5,
+        fault_cooldown_minutes: int = 60,
+        observe_only: bool = False,
     ) -> None:
         self._clock = clock
         self._notifier = notifier
         self._pond_name = pond_name
         self._store = baseline_store
+        self._observe_only = bool(observe_only)
+        self._baseline_storage_error = False
         self._min_learn_amps = float(min_learn_amps)
+        self._fault_debounce = max(1, int(fault_debounce_samples))
+        self._fault_recover = max(1, int(fault_recover_samples))
+        self._fault_cooldown_ms = max(0, int(fault_cooldown_minutes)) * 60000
+        if self._observe_only:
+            print("[OBS] Observation mode active (OBSERVE_ONLY=True): operational alerts and calls suppressed.")
         self._batcher = AlertBatcher(
             clock=clock,
             notifier=notifier,
@@ -175,7 +190,7 @@ class MultiChannelMonitor:
         return self._disabled_count
 
     def load_stored_baselines(self) -> dict:
-        """Load & validate baselines from `IBaselineStore` and apply to matching channels."""
+        """Load & strictly validate baselines from `IBaselineStore`, with `.bak` recovery."""
         if self._store is None:
             return {}
 
@@ -186,7 +201,28 @@ class MultiChannelMonitor:
             expected_units[slot.name] = slot.machine._cfg.units
             expected_modes[slot.name] = slot.machine._cfg.mode
 
-        raw = self._store.load()
+        def _strict_validator(payload) -> bool:
+            return is_valid_baseline_payload(
+                payload,
+                expected_units_by_channel=expected_units,
+                min_learn_amps=self._min_learn_amps,
+                expected_modes_by_channel=expected_modes,
+            )
+
+        try:
+            raw = self._store.load(validator=_strict_validator)
+        except TypeError:
+            raw = self._store.load()
+
+        load_err_fn = getattr(self._store, "last_load_error", None)
+        load_err = load_err_fn() if load_err_fn is not None else None
+        self._baseline_storage_error = bool(load_err)
+        if self._baseline_storage_error:
+            print(
+                "[ERROR] Baseline storage invalid ({}) on both primary and backup; "
+                "entering safe no-baseline monitoring (will NOT auto-learn replacement).".format(load_err)
+            )
+
         valid = validate_loaded_baselines(
             raw,
             expected_units,
@@ -211,6 +247,13 @@ class MultiChannelMonitor:
                     )
                 )
         return valid
+
+    def has_baseline_storage_error(self) -> bool:
+        """Return True if stored baselines failed validation on both primary and `.bak`."""
+        return self._baseline_storage_error
+
+    def _slot_is_observe_only(self, slot: ChannelSlot) -> bool:
+        return self._observe_only or bool(slot.machine is not None and slot.machine._cfg.observe_only)
 
     def notify_missing_baselines(self) -> list:
         """
@@ -257,27 +300,94 @@ class MultiChannelMonitor:
         """Trigger learning (or confirm a >25% baseline change)."""
         return self._learn.trigger_learn(self._slots, self._enabled_indices, self._batcher)
 
-    def emit_boot_online(self) -> bool:
-        """Emit startup online banner once."""
+    def emit_boot_online(self, reset_reason: str = "UNKNOWN") -> bool:
+        """Emit startup online banner once with reset reason (<= 160 ASCII chars)."""
         any_armed = any(
             self._slots[i].machine.state() != STATE_DISARMED
             for i in self._enabled_indices
         )
-        msg = "Aerator Monitor online. Signal: {}. {}.".format(
+        msg = "Aerator Monitor online. Signal: {}. {}. Reset: {}.".format(
             self._notifier.signal_strength(),
             "Armed" if any_armed else "Disarmed",
+            reset_reason,
         )
         return self._notifier.send_alert(msg)
 
-    def _report_sensor_fault(self, slot: ChannelSlot, reason: str) -> None:
-        title = "Aerator {} ({})".format(slot.name, slot.label) if slot.label else "Aerator {}".format(slot.name)
+    def format_offline_recovery_sms(self, offline_ms: int) -> str:
+        """Build ONE consolidated SMS describing current level, state, and offline minutes."""
+        off_min = max(1, int(round(float(offline_ms) / 60000.0)))
+        single_enabled = len(self._enabled_indices) == 1
+        summaries = []
+        for idx in self._enabled_indices:
+            slot = self._slots[idx]
+            disp = self._slot_display_name(slot, single_enabled=single_enabled)
+            if slot.fault_active:
+                summaries.append("{}:FAULT".format(disp))
+            else:
+                st = self._SHORT_STATES.get(slot.machine.state(), slot.machine.state())
+                summaries.append("{}:{:.1f}A({})".format(disp, slot.machine.filtered_amps(), st))
+        body = ", ".join(summaries) if summaries else "No channels"
+        msg = "Modem back online ({} min offline). {}. {}".format(off_min, body, self._pond_name)
+        if len(msg) > 160:
+            msg = msg[:157] + "..."
+        return msg
+
+    def _handle_fault_sample(self, slot: ChannelSlot, reason: str) -> None:
+        slot.valid_streak = 0
+        slot.fault_streak += 1
+        slot.fault_reason_text = reason
+        if slot.fault_streak < self._fault_debounce:
+            return
+
         serial_title = self._slot_display_name(slot)
-        print("[WARN] Sensor problem on {}: {}".format(serial_title, reason))
+        if not slot.fault_active:
+            print("[WARN] Sensor problem on {}: {}".format(serial_title, reason))
         slot.fault_active = True
-        if not slot.fault_reported:
+
+        now = self._clock.now_ms()
+        cooldown_ok = (
+            slot.fault_last_sms_ms is None
+            or self._clock.diff_ms(now, slot.fault_last_sms_ms) >= self._fault_cooldown_ms
+        )
+        if (not slot.fault_reported) and cooldown_ok:
             slot.fault_reported = True
+            slot.fault_last_sms_ms = now
+            if self._slot_is_observe_only(slot):
+                return
+            if serial_title and not serial_title.startswith("A"):
+                title = "{} ({})".format(serial_title, slot.label) if slot.label else serial_title
+            else:
+                title = "Aerator {} ({})".format(slot.name, slot.label) if slot.label else "Aerator {}".format(slot.name)
             msg = "ALERT: Sensor problem on {}. {}".format(title, slot.pond_name)
             self._batcher.enqueue("SENSOR_FAULT", slot.name, slot.label, msg)
+
+    def _handle_valid_sample(self, slot: ChannelSlot) -> None:
+        slot.fault_streak = 0
+        if not slot.fault_active:
+            slot.valid_streak = 0
+            return
+
+        slot.valid_streak += 1
+        if slot.valid_streak < self._fault_recover:
+            return
+
+        serial_title = self._slot_display_name(slot)
+        print("[WARN] Sensor recovered on {}".format(serial_title))
+        was_reported = slot.fault_reported
+        slot.fault_active = False
+        slot.fault_reported = False
+        slot.valid_streak = 0
+        slot.fault_reason_text = ""
+
+        if was_reported:
+            if self._slot_is_observe_only(slot):
+                return
+            if serial_title and not serial_title.startswith("A"):
+                title = "{} ({})".format(serial_title, slot.label) if slot.label else serial_title
+            else:
+                title = "Aerator {} ({})".format(slot.name, slot.label) if slot.label else "Aerator {}".format(slot.name)
+            msg = "OK: Sensor recovered on {}. {}".format(title, slot.pond_name)
+            self._batcher.enqueue("SENSOR_RECOVERED", slot.name, slot.label, msg)
 
     def step_channel(self, slot_index: int) -> None:
         """Read and update a single enabled channel (collecting learn samples if LEARNING)."""
@@ -290,12 +400,15 @@ class MultiChannelMonitor:
         try:
             raw_amps = slot.sensor.read_amps()
             if not slot.sensor.is_valid():
+                reason_fn = getattr(slot.sensor, "fault_reason", None)
+                reason = reason_fn() if reason_fn is not None else ""
+                reason = reason or "invalid sample"
                 if learning:
                     self._learn.record_sample(slot.name, 0.0, valid=False)
                 else:
                     if confirming:
                         self._learn.record_confirm_sample(slot.name, 0.0, valid=False)
-                    self._report_sensor_fault(slot, "invalid sample")
+                    self._handle_fault_sample(slot, reason)
                 return
         except Exception as exc:
             if learning:
@@ -303,11 +416,10 @@ class MultiChannelMonitor:
             else:
                 if confirming:
                     self._learn.record_confirm_sample(slot.name, 0.0, valid=False)
-                self._report_sensor_fault(slot, str(exc))
+                self._handle_fault_sample(slot, str(exc))
             return
 
-        slot.fault_active = False
-        slot.fault_reported = False
+        self._handle_valid_sample(slot)
         slot.last_raw_amps = raw_amps
 
         if learning:
@@ -315,7 +427,12 @@ class MultiChannelMonitor:
         else:
             if confirming:
                 self._learn.record_confirm_sample(slot.name, raw_amps, valid=True)
-            slot.machine.update_with_reading(raw_amps)
+            prev_st = slot.machine.state()
+            new_st = slot.machine.update_with_reading(raw_amps)
+            if prev_st == STATE_BOOT and new_st == STATE_RUNNING:
+                clear_fn = getattr(self._notifier, "clear_stale_restored", None)
+                if clear_fn is not None:
+                    clear_fn(slot.name)
 
     def tick_background(self) -> None:
         """Advance learn timers and alert batch flush."""
@@ -342,10 +459,16 @@ class MultiChannelMonitor:
             self._batcher.clear()
             for idx in self._enabled_indices:
                 self._slots[idx].machine.force_disarm()
+            reset_fn = getattr(self._notifier, "reset_call_episode", None)
+            if reset_fn is not None:
+                reset_fn()
             return STATE_DISARMED
 
         for idx in self._enabled_indices:
             self._slots[idx].machine.force_rearm()
+        reset_fn = getattr(self._notifier, "reset_call_episode", None)
+        if reset_fn is not None:
+            reset_fn()
         return STATE_BOOT
 
     def aggregate_led_state(self) -> str:
@@ -387,9 +510,15 @@ class MultiChannelMonitor:
                     (slot.machine._cfg.mode == "level" or slot.machine._cfg.units > 1)
                     and not slot.machine.has_baseline()
                 ) else ""
+                unsaved = "|UNSAVED" if self._learn.has_unsaved_baseline() else ""
                 amps_shown = slot.last_raw_amps if self._learn.is_learning() else slot.machine.filtered_amps()
-                parts.append("{}: {:.1f}A ({}{})".format(disp, amps_shown, st, no_base))
+                parts.append("{}: {:.1f}A ({}{}{})".format(disp, amps_shown, st, no_base, unsaved))
         if self._learn.is_learning():
             parts.append("LEARNING")
+        if self._observe_only or any(
+            self._slots[i].machine is not None and self._slots[i].machine._cfg.observe_only
+            for i in self._enabled_indices
+        ):
+            parts.append("OBSERVE_ONLY")
         parts.append("Pond: {}".format(self._pond_name))
         return " | ".join(parts)

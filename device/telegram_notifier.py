@@ -4,7 +4,12 @@ Optional Phase 3 Wi-Fi hotspot Telegram notifier (for phone-hotspot setups).
 Activated only when USE_TELEGRAM=True in config.py (default False).
 """
 
-from core.interfaces import IClock, INotifier
+from core.interfaces import (
+    IClock,
+    INotifier,
+    OBSERVE_ONLY_ALLOWED_KINDS,
+    classify_notification_text,
+)
 
 try:
     import network
@@ -29,12 +34,14 @@ class TelegramNotifier(INotifier):
         password: str,
         bot_token: str,
         chat_id: str,
+        observe_only: bool = False,
     ) -> None:
         self._clock = clock
         self._ssid = ssid
         self._password = password
         self._bot_token = bot_token
         self._chat_id = chat_id
+        self._observe_only = bool(observe_only)
         self._queue = []
         self._last_attempt_ms = self._clock.now_ms()
         self._wlan = None
@@ -47,11 +54,23 @@ class TelegramNotifier(INotifier):
         else:
             print("[TELEGRAM] WARN: network module unavailable.")
 
-    def send_alert(self, message: str) -> bool:
+    def send_alert_with_meta(
+        self,
+        message: str,
+        kind: str = "",
+        channel: str = "",
+        call_eligible=None,
+    ) -> bool:
+        eff_kind = str(kind) if kind else classify_notification_text(message)
+        if self._observe_only and eff_kind not in OBSERVE_ONLY_ALLOWED_KINDS:
+            return False
         if len(self._queue) >= self.MAX_QUEUE:
             self._queue.pop(0)
-        self._queue.append(message)
+        self._queue.append((eff_kind, message))
         return True
+
+    def send_alert(self, message: str) -> bool:
+        return self.send_alert_with_meta(message)
 
     def is_busy(self) -> bool:
         return len(self._queue) > 0
@@ -74,7 +93,9 @@ class TelegramNotifier(INotifier):
                 self._wlan.connect(self._ssid, self._password)
             return
 
-        msg = self._queue.pop(0)
+        eff_kind, msg = self._queue.pop(0)
+        if self._observe_only and eff_kind not in OBSERVE_ONLY_ALLOWED_KINDS:
+            return
         url = "https://api.telegram.org/bot{}/sendMessage".format(self._bot_token)
         try:
             resp = requests.post(url, json={"chat_id": self._chat_id, "text": msg})

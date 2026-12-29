@@ -130,3 +130,12 @@ When a channel uses `"mode": "level"` (default on Channel 1 `GPIO34`, `sim_max_a
 4. **Absolute Ceiling (`MAX_AMPS`):** When `MAX_AMPS > 0.0` in `"level"` mode (with or without baseline, whenever not `DISARMED`), `filtered_amps > MAX_AMPS` for `5 s` emits `"DANGER: Current X.XA above limit Y.YA. Check for overload or short circuit. <Pond>"` (repeats every `10 min`, max `6`), recovering once `< 0.95 * MAX_AMPS` for `30 s` (max `1` recovery SMS per `10 min`). When `MAX_AMPS == 0.0` in `"level"` mode, prints one boot Serial warning and appends `", MAX_AMPS: not set"` to daily alive SMS.
 5. **Pre-Learn Confirmed-Alert Flush:** Starting `LEARN` flushes any queued `STOPPED`/`REMINDER` batch immediately if a `"level"` channel is already in `STOPPED_ALERTED` (never flushes unconfirmed `STOP_PENDING`).
 6. **Daily Summary & `OBSERVE_ONLY`:** Daily min/max/avg is tracked with 4 scalar variables (no sample arrays). When `OBSERVE_ONLY = True`, all alerts/warnings/ceiling notifications and voice calls are suppressed while `ALIVE`, boot/learn SMS, and hourly Serial min/max logs continue normally.
+
+---
+
+## 7. Reliability Hardening Controls
+
+- **Priority Modem Queue & Exponential Backoff (`device/modem_notifier.py`):** Coalesces pending SMS by `(kind, channel, number)`, protects priority `STOPPED`/`DANGER`/total-loss messages (`P3`) from eviction by `REMINDER` (`P2`) or info (`P1`), retries critical items with `(5 s, 15 s, 60 s, 5 min, 10 min)` backoff while offline, drops info items after `3` retries, caps `_rx_buf` at `1024` chars, and sends ONE consolidated recovery SMS (`offline duration`, `level`, `state`) upon reconnection.
+- **Persistent Store Guard (`core/learn_manager.py`):** Checks `save()` return value; on failure retains in-memory baseline, emits `"Baseline NOT saved to flash"` once, shows `|UNSAVED`, and retries every `60 s`.
+- **Sensor Fault Debounce & Clipping (`core/rms_math.py`, `device/adc_current_sensor.py`, `core/multi_channel.py`):** Debounces `3` consecutive faults (`>= 2%` samples within `2%` of `0 V`/`3.3 V` -> `"saturated"`, or samples `<` dynamic minimum >= `20/cycle`), limits fault SMS to `1/hr/channel`, and requires `5` valid reads for `OK: Sensor recovered`.
+- **Boot Telemetry & Restart Grace (`config.py`, `main.py`, `core/state_machine.py`):** `BOOT_SMS = True` includes `Reset: <reason>`; `"level"` mode with stored baseline uses `BOOT_GRACE_LEVEL_SECONDS = 60` on reboot. `TelegramNotifier` (`USE_TELEGRAM`) is marked **EXPERIMENTAL** (untested on hardware).

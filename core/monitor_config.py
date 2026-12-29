@@ -6,6 +6,28 @@ and timers without touching global module state.
 """
 
 
+def format_reset_reason(machine_mod) -> str:
+    """Map MicroPython `machine.reset_cause()` integer to a short ASCII label."""
+    if machine_mod is None or not hasattr(machine_mod, "reset_cause"):
+        return "UNKNOWN"
+    try:
+        cause = machine_mod.reset_cause()
+    except Exception:
+        return "UNKNOWN"
+
+    mapping = (
+        ("WDT_RESET", "WDT"),
+        ("PWRON_RESET", "PWRON"),
+        ("HARD_RESET", "HARD"),
+        ("DEEPSLEEP_RESET", "DEEPSLEEP"),
+        ("SOFT_RESET", "SOFT"),
+    )
+    for attr, label in mapping:
+        if hasattr(machine_mod, attr) and cause == getattr(machine_mod, attr):
+            return label
+    return str(cause)
+
+
 class MonitorConfig:
     """Holds all thresholds, timers, and labels needed by one AeratorStateMachine."""
 
@@ -19,6 +41,7 @@ class MonitorConfig:
         median_window: int = 5,
         arm_on_first_run: bool = True,
         boot_grace_minutes: int = 10,
+        boot_grace_level_seconds: int = 60,
         alert_delay_seconds: int = 30,
         remind_every_minutes: int = 10,
         max_reminders: int = 6,
@@ -69,6 +92,7 @@ class MonitorConfig:
         self.median_window = median_window
         self.arm_on_first_run = arm_on_first_run
         self.boot_grace_minutes = boot_grace_minutes
+        self.boot_grace_level_seconds = int(boot_grace_level_seconds)
         self.alert_delay_seconds = alert_delay_seconds
         self.remind_every_minutes = remind_every_minutes
         self.max_reminders = max_reminders
@@ -159,6 +183,7 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
         median_window=cfg.MEDIAN_WINDOW,
         arm_on_first_run=cfg.ARM_ON_FIRST_RUN,
         boot_grace_minutes=cfg.BOOT_GRACE_MINUTES,
+        boot_grace_level_seconds=getattr(cfg, "BOOT_GRACE_LEVEL_SECONDS", 60),
         alert_delay_seconds=cfg.ALERT_DELAY_SECONDS,
         remind_every_minutes=cfg.REMIND_EVERY_MINUTES,
         max_reminders=cfg.MAX_REMINDERS,
@@ -200,4 +225,112 @@ def build_monitor_config(cfg, channel_cfg=None) -> MonitorConfig:
         max_amps_max_repeats=getattr(cfg, "MAX_AMPS_MAX_REPEATS", 6),
         max_amps_recover_cooldown_minutes=getattr(cfg, "MAX_AMPS_RECOVER_COOLDOWN_MINUTES", 10),
         observe_only=bool(getattr(cfg, "OBSERVE_ONLY", False)),
+    )
+
+
+VALID_NOTIFY_MODES = ("sms", "call", "both")
+VALID_SIM_SCENARIOS = (
+    "pot",
+    "normal",
+    "one_stops",
+    "several_stop",
+    "ground_motor",
+    "startup_surge",
+    "high_current",
+    "total_power_fail",
+    "recovery",
+    "sensor_fail",
+    "network_fail",
+)
+
+
+def resolve_notify_mode(cfg) -> str:
+    """Resolve effective NOTIFY_MODE ('sms', 'call', or 'both'), honoring legacy ENABLE_CALL."""
+    mode = str(getattr(cfg, "NOTIFY_MODE", "sms") or "sms").strip().lower()
+    if bool(getattr(cfg, "ENABLE_CALL", False)) and mode == "sms":
+        mode = "both"
+    return mode
+
+
+def validate_level_thresholds(cfg, channel_cfg=None) -> str:
+    """
+    Validate level-mode thresholds, notification mode, and simulation flags at boot.
+
+    Raises `ValueError` on unsafe/contradictory combinations; otherwise returns a
+    concise one-line active threshold summary string.
+    """
+    ch = channel_cfg or {}
+    notify_mode = resolve_notify_mode(cfg)
+    if notify_mode not in VALID_NOTIFY_MODES:
+        raise ValueError(
+            "Invalid NOTIFY_MODE '{}'; expected 'sms', 'call', or 'both'".format(notify_mode)
+        )
+
+    sim_scenario = str(getattr(cfg, "SIM_SCENARIO", "pot") or "pot").strip().lower()
+    if sim_scenario not in VALID_SIM_SCENARIOS:
+        raise ValueError(
+            "Invalid SIM_SCENARIO '{}'; expected one of {}".format(
+                sim_scenario, ", ".join(VALID_SIM_SCENARIOS)
+            )
+        )
+
+    alert_drop = float(ch.get("alert_drop_amps", getattr(cfg, "ALERT_DROP_AMPS", 2.0)))
+    large_drop = float(ch.get("large_drop_amps", getattr(cfg, "LARGE_DROP_AMPS", 8.0)))
+    min_run = float(ch.get("min_run_amps", getattr(cfg, "MIN_RUN_AMPS", 1.0)))
+    run_on = float(ch.get("run_on_amps", getattr(cfg, "RUN_ON_AMPS", 1.5)))
+    run_off = float(ch.get("run_off_amps", getattr(cfg, "RUN_OFF_AMPS", 1.0)))
+    mild_frac = float(getattr(cfg, "LEVEL_HIGH_FRACTION", 1.3))
+    high_warn_frac = float(getattr(cfg, "HIGH_WARN_FRACTION", 1.6))
+    max_amps = float(ch.get("max_amps", getattr(cfg, "MAX_AMPS", 0.0)))
+    ring_s = int(getattr(cfg, "RING_SECONDS", getattr(cfg, "CALL_RING_SECONDS", 15)))
+    call_repeats = int(getattr(cfg, "CALL_MAX_REPEATS", 2))
+
+    if alert_drop <= 0.0:
+        raise ValueError("ALERT_DROP_AMPS must be > 0.0 (got {})".format(alert_drop))
+    if large_drop < alert_drop:
+        raise ValueError(
+            "LARGE_DROP_AMPS ({}) must be >= ALERT_DROP_AMPS ({})".format(large_drop, alert_drop)
+        )
+    if min_run <= 0.0:
+        raise ValueError("MIN_RUN_AMPS must be > 0.0 (got {})".format(min_run))
+    if run_off >= run_on:
+        raise ValueError("RUN_OFF_AMPS ({}) must be < RUN_ON_AMPS ({})".format(run_off, run_on))
+    if mild_frac <= 1.0:
+        raise ValueError("LEVEL_HIGH_FRACTION must be > 1.0 (got {})".format(mild_frac))
+    if high_warn_frac <= mild_frac:
+        raise ValueError(
+            "HIGH_WARN_FRACTION ({}) must be > LEVEL_HIGH_FRACTION ({})".format(
+                high_warn_frac, mild_frac
+            )
+        )
+    if max_amps < 0.0:
+        raise ValueError("MAX_AMPS must be >= 0.0 (got {})".format(max_amps))
+    if max_amps > 0.0:
+        if max_amps <= min_run:
+            raise ValueError(
+                "MAX_AMPS ({}) must be > MIN_RUN_AMPS ({}) when enabled".format(max_amps, min_run)
+            )
+        if alert_drop >= max_amps:
+            raise ValueError(
+                "ALERT_DROP_AMPS ({}) must be < MAX_AMPS ({}) when enabled".format(alert_drop, max_amps)
+            )
+    if ring_s <= 0:
+        raise ValueError("RING_SECONDS must be > 0 (got {})".format(ring_s))
+    if call_repeats < 1:
+        raise ValueError("CALL_MAX_REPEATS must be >= 1 (got {})".format(call_repeats))
+
+    disp = ch.get("name") or ("MAIN" if ch.get("mode", "level") == "level" else "A{}".format(ch.get("id", "1")))
+    max_label = "{:.1f}A (enabled)".format(max_amps) if max_amps > 0.0 else "0.0A (disabled)"
+    return (
+        "[Thresholds] {}: drop={:.1f}A, large_drop={:.1f}A, min_run={:.1f}A, "
+        "mild={:.1f}x, high_warn={:.1f}x, max_amps={}, notify={}".format(
+            disp,
+            alert_drop,
+            large_drop,
+            min_run,
+            mild_frac,
+            high_warn_frac,
+            max_label,
+            notify_mode,
+        )
     )

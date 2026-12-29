@@ -12,9 +12,13 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 
 - **Phase 1 (Done):** Foundation, pure-Python interfaces (`core/`), Wokwi simulation circuit, and SDLC docs.
 - **Phase 2 (Done):** Pure-Python `MedianFilter` + `AeratorStateMachine`, `pytest` suite, and Wokwi alert/recovery simulation.
-- **Phase 3 (Done):** Real hardware drivers (`AdcCurrentSensor` with 50 Hz RMS + `CALIBRATION_MODE` + sample-rate check/`@micropython.native` fallback, non-blocking `ModemNotifier` for A7670C + `MODEM_TEST_MODE` + experimental `ENABLE_CALL`, optional `TelegramNotifier`) and full hardware documentation.
+- **Phase 3 (Done):** Real hardware drivers (`AdcCurrentSensor` with 50 Hz RMS + clipping/min-sample checks + `CALIBRATION_MODE` + sample-rate check/`@micropython.native` fallback, non-blocking `ModemNotifier` for A7670C with priority queue + critical exponential backoff + bounded RX buffer + experimental `ENABLE_CALL`, and **EXPERIMENTAL / untested** `TelegramNotifier`) and full hardware documentation.
 - **Adaptive Level Mode (Default Main-Wire Config):** Channel 1 (`GPIO34`) defaults to `"mode": "level"` (`sim_max_amps = 40.0`, Channels 2–4 disabled) with no aerator count in config, ratchet-guarded `LEARN` button, `OBSERVE_ONLY` option, and daily incremental min/max/avg SMS summary.
-- **Next (Day 4–5):** Breadboard & clamp-meter bench testing on real ESP32 + A7670C hardware.
+- **Version 1.0 Release Freeze (`READY FOR HARDWARE BENCH TESTING` — Software Verified, Hardware `NOT TESTED`):** Complete software architecture frozen at v1.0 (`145/145` `pytest`, `15/15` mutations killed, `compileall = 0`, `26` flat files in `wokwi_flat/`):
+  - Flash-backed persistent critical SMS/call queue (`alert_queue.json` + `.tmp` + `.bak`) with uncertain `in_flight` recovery and stale-alert cancellation after recovery.
+  - Strict `OBSERVE_ONLY` suppression at both event-generation (`AeratorStateMachine`, `MultiChannelMonitor` blocking `SENSOR_FAULT`/`SENSOR_RECOVERED`) and final dispatch layers (`ModemNotifier`, `SerialNotifier`, `TelegramNotifier`).
+  - Full baseline schema validation (version, required fields, units, IDs, finite positive bounds, `confirmed_baseline_amps`) + validated `.bak` recovery.
+  - **Physical Hardware `NOT TESTED`:** Real ESP32 ADC sampling/calibration, `SCT-013` selection, Jio 4G SMS, experimental VoLTE calling, backup UPS sizing/hold-up, and `>= 72 h` endurance MUST pass [HARDWARE_VALIDATION_CHECKLIST.md](file:///b:/Aerator%20Monitor/HARDWARE_VALIDATION_CHECKLIST.md) before field deployment (never treat as production-ready without physical evidence).
 
 ---
 
@@ -30,8 +34,8 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 | 2 | **2.2 kΩ resistors** (1% metal film) | Stiff voltage divider creating one shared ~1.65 V DC midpoint bias from `3.3 V` |
 | 1 | **47 µF electrolytic capacitor** | Smooths the shared 1.65 V midpoint bias to `GND` (prevents channel cross-talk) |
 | 1–4 | **3.5 mm TRS jack breakouts** (or jumper leads) | Connects each SCT-013 plug cleanly to breadboard |
-| 1 | **Dedicated 5 V ≥ 2 A DC PSU** + **470–1000 µF cap** | Powers A7670C (modems pull 1–2 A TX spikes; do NOT power from ESP32 USB/3.3 V) |
-| 1 | **5 V USB power adapter** (for ESP32) | Stable indoor panel supply |
+| 1 | **Dedicated 5 V ≥ 2 A DC PSU** + **470–1000 µF cap** + **5 V DC UPS / battery backup (`>= 2 A` peak; size per checklist)** | Powers A7670C & ESP32 (`GPIO` + LTE bursts need 1–2 A spikes). Mains-only adapters die immediately on power cuts; validate actual hold-up time per [HARDWARE_VALIDATION_CHECKLIST.md](file:///b:/Aerator%20Monitor/HARDWARE_VALIDATION_CHECKLIST.md) (`NOT TESTED`). |
+| 1 | **Optional 5 V USB power adapter** (feeding UPS input) | Stable indoor panel supply |
 | 1 | **Momentary push button** | Arm / Disarm maintenance toggle (`GPIO27`) |
 | 1 | **Project box, breadboard/perfboard, jumper wires** | Clean indoor panel enclosure |
 
@@ -49,8 +53,8 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
 | **Push Button (Arm/Disarm)** | `GPIO27` and `GND` | Internal `PULL_UP` enabled; short press disarms/re-arms all 4 channels. |
 | **LEARN Button (Shared)** | `GPIO25` and `GND` | Internal `PULL_UP` enabled; hold **3 s** while all aerators run to learn baselines. |
 | **Status LED (Shared)** | `GPIO2` (onboard LED) | Shows highest-priority state across all active channels. |
-| **A7670C `TXD`** | `GPIO16` (`RX2`) | UART2 RX. (Ensure A7670C I/O logic level is 3.3 V compatible.) |
-| **A7670C `RXD`** | `GPIO17` (`TX2`) | UART2 TX. |
+| **A7670C `TXD`** | `GPIO16` (`RX2`) | UART2 RX. **CRITICAL:** Measure A7670C breakout UART logic voltage (`1.8 V` vs `3.3 V` vs `5 V`) first; ESP32 requires `3.3 V` logic (use a level shifter if `1.8 V` or `5 V`). |
+| **A7670C `RXD`** | `GPIO17` (`TX2`) | UART2 TX (`3.3 V` out from ESP32). |
 | **A7670C `PWRKEY`** | `GPIO4` (optional) | Set `MODEM_PWRKEY_PIN = -1` in `config.py` if your board auto-boots. |
 | **A7670C `VCC` / `5V`** | **Dedicated 5 V ≥ 2 A PSU `+`** | **Do NOT connect to ESP32 3V3!** |
 | **A7670C `GND` + PSU `GND`** | **ESP32 `GND`** | All grounds MUST be tied together. |
@@ -65,7 +69,7 @@ Low-cost aquaculture pond aerator monitor using an ESP32 DevKit V1, an SCT-013 c
                     ├── CT3 Lead 1 ──[33 Ω burden]*── CT3 Lead 2 ── GPIO32 (A3)
                     └── CT4 Lead 1 ──[33 Ω burden]*── CT4 Lead 2 ── GPIO33 (A4)
 ```
-*\*Use a separate burden resistor across each CT's own leads for current-output CTs (SCT-013-000). Skip the external 33 Ω resistor for voltage-output models like `SCT-013-030` (`BURDEN_OHMS = 1.0`, `CT_RATIO = 30.0`).*
+*\*Use a separate burden resistor across each CT's own leads for current-output CTs (`CT_TYPE = "current_output"`, e.g. SCT-013-000 with `CT_RATIO = 2000.0`, `BURDEN_OHMS = 33.0`). Skip the external 33 Ω resistor for voltage-output models like `SCT-013-030` (`CT_TYPE = "voltage_output"`, `CT_FULLSCALE_AMPS = 30.0`, `CT_FULLSCALE_VOLTS = 1.0`).*
 
 ---
 
@@ -100,12 +104,13 @@ Copy-Item secrets_example.py secrets.py
    ```
 
 ### What You Should See in Wokwi (Default Main-Wire Pot `MAIN`: 0–40 A)
-- Boot lines list only enabled channels (`[Channel] MAIN (GPIO34, mode=level, 1 units) -> ENABLED ...`), followed by `Disabled channels hidden: 3`.
-- Boot banner: `[SMS -> ...] Aerator Monitor online. Signal: N/A. Armed.` and `No baseline learned. Press LEARN.` (until `baselines.json` has been learned).
+- Boot lines list only enabled channels (`[Channel] MAIN (GPIO34, mode=level, 1 units) -> ENABLED ...`), followed by `Disabled channels hidden: 3`, and `[Thresholds] MAIN: drop=2.0A, ...`.
+- Boot banner: `[SIMULATED SMS -> ...] Aerator Monitor online. Signal: N/A. Armed. Reset: ...` and `No baseline learned. Press LEARN.` (until `baselines.json` has been learned).
 - Every 1 s: `MAIN: 20.5A (BOOT|NO_BASE) | Pond: Pond1` -> turns to `MAIN: 20.5A (RUN|NO_BASE) | Pond: Pond1` in ~3 s (`MAIN: 20.5A (RUN) | Pond: Pond1` after `LEARN`).
 - Hold the green **LEARN button (`GPIO25`) for 3 s** while the pot is steady (for example `18.2 A`). Wait `20 s` -> prints `Learned 18.2A`.
-- Turn the pot down by more than `2.0 A` (`ALERT_DROP_AMPS`, e.g., to `14.8 A`) for `30 s` -> prints `ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator may have stopped. Pond1` (or if drop `>= 8.0 A`, adds `"Ground motor off? Press LEARN twice if intended."`; if `< 0.2*B` or `< 1.0 A`, prints `"Power cut, all stopped or sensor unplugged?"`).
+- Turn the pot down by more than `2.0 A` (`ALERT_DROP_AMPS`, e.g., to `14.8 A`) for `30 s` -> prints `ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator or another motor may have stopped. Check the pond. Pond1` (or if drop `>= 8.0 A`, adds `"Multiple motors or large load off? Press LEARN twice if intended."`; if `< 0.2*B` or `< 1.0 A`, prints `"Power cut, all stopped or sensor unplugged?"`).
 - Turn the pot back above `17.0 A` (`B - 0.6 * 2.0 A`) for `10 s` -> prints `OK: Current normal again (18.2A, normal 18.2A). Was off 1 min. Pond1`.
+- **Scripted Scenarios (`SIM_SCENARIO` in `config.py`):** Instead of turning the knob manually, set `SIM_SCENARIO` to `"normal"`, `"one_stops"`, `"several_stop"`, `"ground_motor"`, `"startup_surge"`, `"high_current"`, `"total_power_fail"`, `"recovery"`, `"sensor_fail"`, or `"network_fail"` (default `"pot"` keeps manual Wokwi potentiometer control). Outputs carry `[SIMULATED]` and never prove physical cellular or CT behavior.
 - Press the yellow button (`GPIO27`) to toggle `DISARMED` (1 Hz slow LED blink, zero alerts).
 - *(Optional channels 2–4 stay disabled in `config.py` and hidden at boot/status. For example, a second CT clamp on the ground-motor wire could use Channel 2 in a later version; multi-channel setups display `A1`, `A2`, ... or custom per-channel `"name"` labels.)*
 
@@ -145,30 +150,40 @@ py -m mpremote connect COM3 repl
 
 `config.py` ships with **safe Wokwi simulation defaults**. Change only the flags listed below as you progress:
 
-| Stage | `USE_SIM_SENSOR` | `USE_MODEM` | `CALIBRATION_MODE` | `MODEM_TEST_MODE` | `secrets.py` Required? |
-|-------|------------------|-------------|--------------------|-------------------|------------------------|
-| **1. Wokwi Simulation (Shipped Default)** | `True` | `False` | `False` | `False` | Optional (falls back to `secrets_example.py`) |
-| **2. Desk CT Calibration (Serial only)** | `False` | `False` | `True` | `False` | **Yes** (real phone numbers required) |
-| **3. Desk Jio Modem Test (Pot or CT)** | `True` or `False` | `True` | `False` | `True` | **Yes** (real phone numbers required) |
-| **4. Real Pond Production Install** | `False` | `True` | `False` | `False` | **Yes** (real phone numbers required) |
+| Stage | `USE_SIM_SENSOR` | `USE_MODEM` | `BOOT_SMS` | `CALIBRATION_MODE` | `secrets.py` Required? |
+|-------|------------------|-------------|------------|--------------------|------------------------|
+| **1. Wokwi Simulation (Shipped Default)** | `True` | `False` | `True` | `False` | Optional (falls back to `secrets_example.py`) |
+| **2. Desk CT Calibration (Serial only)** | `False` | `False` | `True` | `True` | **Yes** (real phone numbers required) |
+| **3. Desk Jio Modem Test (Pot or CT)** | `True` or `False` | `True` | `True` | `False` | **Yes** (real phone numbers required) |
+| **4. Real Pond Production Install** | `False` | `True` | `True` | `False` | **Yes** (real phone numbers required) |
 
-*(Optional flags: `ENABLE_CALL = False` keeps voice calls off so SMS is always primary; set `OBSERVE_ONLY = True` during trial days to suppress all stop/recovery/high-current alerts and calls while still sending boot/learn messages, daily alive summaries, and hourly Serial min/max lines; `USE_TELEGRAM = True` also requires real Wi-Fi/Telegram credentials in `secrets.py`.)*
+*(Optional flags: `NOTIFY_MODE = "sms"` keeps SMS as the proven default until VoLTE calling is tested physically (`"call"` and `"both"` place **EXPERIMENTAL** ring calls for critical events only—`STOPPED`, total loss, `DANGER`—with `RING_SECONDS = 15`, `CALL_RETRY_LIMIT = 1`, `CALL_MAX_REPEATS = 2`, `CALL_COOLDOWN_MINUTES = 10`; sensor faults, warnings, recoveries, and daily summaries never call); `BOOT_SMS = True` sends `"Aerator Monitor online... Reset: <reason>."`; `OBSERVE_ONLY = True` suppresses all operational alerts, `SENSOR_FAULT`/`SENSOR_RECOVERED`, and calls at both generation and dispatch layers (sending only daily summaries & boot/learn SMS plus local Serial logs); `USE_TELEGRAM = True` enables `TelegramNotifier`, which is **EXPERIMENTAL (untested on real ESP32 hardware)** and requires phone hotspot Wi-Fi + Telegram credentials in `secrets.py`.)*
 
 ---
 
-## 8. Safe Bench Testing (Line Splitter + Small Load) & Calibration
+## 8. Safe Bench Testing, Calibration & Physical Limitations
 
 **Test at your desk BEFORE touching the pond panel:**
-1. **Use an off-the-shelf AC line splitter** (such as a commercial clamp-meter line splitter plug/adapter). A normal 2-core mains cable **cannot** be clamped because Live and Neutral currents cancel out to ~0 A, and you must **NEVER cut or strip a mains cord yourself**.
-2. Plug a known resistive/motor test load (e.g., a hairdryer or small fan) into the line splitter and clip the SCT-013 around the **1x or 10x single-line loop** of the splitter.
-3. In `config.py`, set:
+1. **CT Sizing Check:** Select an SCT-013 rated comfortably above your measured peak phase current + starting headroom. **Do not use a `30 A` rated `SCT-013-030` if your feeder runs near `32 A+`!** Use an `SCT-013-050` (`50 A / 1 V`), `SCT-013-060` (`60 A / 1 V`), or `SCT-013-000` (`100 A / 50 mA`) with a burden resistor sized so `1.65 V ± V_peak` stays cleanly inside the ESP32 ADC1 linear window (`~0.15 V–2.5 V`).
+2. **Use an off-the-shelf AC line splitter** (such as a commercial clamp-meter line splitter plug/adapter). A normal 2-core mains cable **cannot** be clamped because Live and Neutral currents cancel out to ~0 A, and you must **NEVER cut or strip a mains cord yourself**.
+3. Plug a known resistive/motor test load (e.g., a hairdryer or small fan) into the line splitter and clip the SCT-013 around the **1x or 10x single-line loop** of the splitter.
+4. In `config.py`, set:
    - `USE_SIM_SENSOR = False`
    - `CALIBRATION_MODE = True`
-   - `CT_RATIO` and `BURDEN_OHMS` for your SCT-013 model.
-4. Watch the Serial output:
-   `[CAL] method=standard | n=1050 (10500 sps, 210.0/cyc) | DC=1648.2 mV | Vrms=82.40 mV | Irms=4.99 A`
-5. Compare `Irms` with a handheld clamp meter on the same line splitter loop and adjust `CAL_FACTOR = clamp_meter_amps / esp32_irms`.
-6. Once calibrated, set `CALIBRATION_MODE = False`.
+   - `CT_TYPE = "current_output"` (`CT_RATIO`, `BURDEN_OHMS`) for SCT-013-000 **or** `CT_TYPE = "voltage_output"` (`CT_FULLSCALE_AMPS = 30.0`, `CT_FULLSCALE_VOLTS = 1.0`) for SCT-013-030. Note: the device refuses to boot on an unknown `CT_TYPE` or unsafe `validate_level_thresholds()` thresholds, and warns if your scale could clip at `MAX_AMPS`.
+5. Watch the Serial output:
+   `[CAL] ch=MAIN | method=standard | n=1050 (10500 sps, 210.0/cyc) | DC=1648.2 mV | Vrms=82.40 mV | Irms=4.99 A`
+6. Compare `Irms` with a handheld True-RMS clamp meter on the same line splitter loop and adjust `CAL_FACTOR = clamp_meter_amps / esp32_irms`.
+7. Once calibrated, set `CALIBRATION_MODE = False`.
+
+### Limits of One Clamp on One Phase & What Still Needs Physical Validation
+- **One clamp monitors one phase conductor only:** Currents on the other two phases of a 3-phase supply are completely unobserved (`Version 2` three-phase expansion is parked and not implemented).
+- **Cannot identify specific motors:** Aggregate current cannot distinguish which individual aerator or motor stopped.
+- **Masking & simultaneous switching:** One motor starting while another stops can cancel out in net current; a running ground motor can mask a smaller aerator stopping unless `LEARN` is pressed after intentional switching.
+- **Voltage fluctuations & zero-current meaning:** Supply voltage sags/surges alter current readings; `0 A` does not necessarily prove a total 3-phase power cut (it may indicate switches off, one phase tripped, or an unplugged CT).
+- **Current does not prove aeration:** A broken paddle-wheel coupling or stalled shaft may still draw magnetizing current without moving water.
+- **Field thresholds & observe-first rule:** Do not guess production thresholds (`ALERT_DROP_AMPS`, `LARGE_DROP_AMPS`, `MAX_AMPS`)—measure real pond currents and run `OBSERVE_ONLY = True` (e.g., 72 hours) first before enabling live alerts.
+- **Unverified hardware (`NOT TESTED`):** Actual Wokwi MicroPython VM execution, real ESP32 ADC sample rate/nonlinearity, physical CT calibration (`CAL_FACTOR`), backup UPS sizing & hold-up runtime, real Jio 4G SMS delivery, experimental VoLTE `ATD` voice calling, and `>= 72 h` field endurance remain **`NOT TESTED`** until verified via [HARDWARE_VALIDATION_CHECKLIST.md](file:///b:/Aerator%20Monitor/HARDWARE_VALIDATION_CHECKLIST.md).
 
 ### Configuring Motor Thresholds & Intentionally-Off Aerators (`config.py`)
 `config.py` ships with starter defaults for **2–3 A motors** (`RUN_ON_AMPS = 1.5`, `RUN_OFF_AMPS = 1.0`, `NORMAL_AMPS_HINT = "2-3A"`), and all channels inherit those global values unless overridden per channel. **Real production values must come from handheld clamp-meter measurements on your actual motor:**
@@ -187,7 +202,7 @@ In `"level"` mode (default on Channel 1 `GPIO34`), there is **no aerator count**
 3. **Important Limitation:** Make sure **all desired aerators are actually running** when you press LEARN. **An already-stopped aerator at LEARN time is NOT protected**, because the device learns that lower total as the new "normal".
 4. **Other Features in Level Mode:**
    - **No baseline at boot:** Sends `"No baseline learned. Press LEARN."` and still watches for total power loss (`< MIN_RUN_AMPS`, default `1.0 A`).
-   - **Drop hints:** Drops `>= LARGE_DROP_AMPS` (`8.0 A`) mention `"Ground motor off? Press LEARN twice if intended."`; drops below `0.2 * B` or `MIN_RUN_AMPS` warn `"Power cut, all stopped or sensor unplugged?"`.
+   - **Drop hints:** Drops `>= LARGE_DROP_AMPS` (`8.0 A`) mention `"Multiple motors or large load off? Press LEARN twice if intended."`; drops below `0.2 * B` or `MIN_RUN_AMPS` warn `"Power cut, all stopped or sensor unplugged?"`.
    - **Higher than learned:** Mild current rise (`> 1.3 * B` up to `1.6 * B` for `60 s`) sends `"Current higher than learned: X.XA vs B.BA. Press LEARN if this is normal"` (max once per hour).
    - **High-Current Warning (`> HIGH_WARN_FRACTION * B`, default `1.6×` for `10 s`):** Supersedes the mild notice and warns `"WARNING: Current high X.XA vs normal B.BA. Ground motor on? Press LEARN so aerators stay watched, else check overload. Pond1"` (repeats every `10 min`, max `3` times; clears when `< 1.3 * B` for `30 s`).
    - **Setting `MAX_AMPS` (Absolute Safety Ceiling):** Set `MAX_AMPS` in [config.py](file:///b:/Aerator%20Monitor/config.py) to slightly below your main MCB breaker or main feeder cable rating (e.g. `MAX_AMPS = 45.0` on a `50 A` breaker/wire). While `MAX_AMPS = 0.0` (disabled), the device prints a boot warning on Serial and includes `"MAX_AMPS: not set"` in the daily summary. When set (`> 0.0`), sustained current `> MAX_AMPS` for `5 s` sends `"DANGER: Current X.XA above limit Y.YA..."` (every `10 min`, max `6`; works even before LEARN; clears once `< 0.95 * MAX_AMPS` for `30 s`, max 1 recovery SMS per `10 min`).
@@ -206,11 +221,11 @@ When one CT clamp monitors a shared feeder wire powering 1–4 aerators:
    - **Similar motor sizes only:** Motors sharing one wire should be similar in HP/current; otherwise a small motor stopping may drop current by less than `degraded_fraction` (`0.5 × average unit`) and be missed.
    - **Changing `units`:** Whenever you add or remove an aerator on a wire, update `"units"` in `config.py`, upload it, and **run LEARN again** (the ESP32 detects `stored units != config units` at boot and warns you to re-learn).
 
-### Testing the Jio 4G Modem (`MODEM_TEST_MODE`)
+### Testing the Jio 4G Modem (`BOOT_SMS`)
 1. Insert an active Jio SIM (PIN unlocked, SMS plan active) into the A7670C with antenna attached and 5 V ≥ 2 A PSU connected.
-2. Set `USE_MODEM = True` and `MODEM_TEST_MODE = True` in `config.py`.
+2. Set `USE_MODEM = True` (keep `BOOT_SMS = True`) in `config.py`.
 3. Boot the ESP32 and watch the AT log in Serial (`AT` -> `ATE0` -> `AT+CPIN?` -> `AT+CEREG?;+CREG?` -> `AT+CSQ` -> `AT+CIREG?` -> `AT+CMGF=1` -> `AT+CMGS`).
-4. Confirm you receive `"Aerator Monitor online. Signal: X. Armed."` on both numbers, then set `MODEM_TEST_MODE = False` for production so reboots don't send extra SMS.
+4. Confirm you receive `"Aerator Monitor online. Signal: X. Armed. Reset: PWRON."` on both numbers. Leave `BOOT_SMS = True` in production so unexpected WDT/power resets are reported (set `BOOT_SMS = False` only if you prefer silent reboots). If cellular connectivity drops mid-outage, critical alerts retry with exponential backoff up to 10 min and send ONE consolidated recovery status SMS when signal returns.
 
 ---
 

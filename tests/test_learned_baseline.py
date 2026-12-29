@@ -186,8 +186,14 @@ def test_persistence_reload_and_corrupt_or_mismatched_units_fallback(tmp_path, c
     assert (tmp_path / "baselines.json.bak").exists()
     assert not (tmp_path / "baselines.json.tmp").exists()
 
-    # Corrupt file on disk -> load returns None safely without raising
+    # Corrupt primary file on disk -> restores cleanly from .bak backup!
     fpath.write_text("{corrupt json", encoding="utf-8")
+    restored = flash.load()
+    assert restored is not None
+    assert restored["channels"]["1"]["baseline_amps"] == 15.6
+
+    # Corrupt BOTH primary and .bak -> load returns None safely without raising
+    (tmp_path / "baselines.json.bak").write_text("{also corrupt", encoding="utf-8")
     assert flash.load() is None
 
 
@@ -452,9 +458,9 @@ def test_learning_suspends_alerts_resets_machines_and_refuses_when_disarmed_or_a
     assert mon.slots()[0].machine.state() == STATE_RUNNING
     assert mon.slots()[1].machine.state() == STATE_RUNNING
 
-    # Also test refusal when a channel has a sensor fault
+    # Also test refusal when a channel has a debounced sensor fault (3 consecutive invalid reads)
     sensors["2"].valid = False
-    _step(mon, clock, 2)
+    _step(mon, clock, 3)
     assert mon.slots()[1].fault_active is True
     assert mon.trigger_learn() == LearnManager.STATE_IDLE
 

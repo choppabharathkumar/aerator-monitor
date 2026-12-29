@@ -1,5 +1,42 @@
 # Changelog — Aerator Monitor
 
+## [1.0.0] - Version 1.0 Release Freeze (`READY FOR HARDWARE BENCH TESTING`)
+### Added
+- `device/flash_alert_queue_store.py` & `core/interfaces.py` (`IAlertQueueStore`): Flash-backed persistent critical alert & call queue (`ALERT_QUEUE_FILE = "alert_queue.json"`) preserving structured metadata, SMS vs call attempts, uncertain `in_flight` state, bounded storage (`<= 16` items), minimal dirty-only flash writes, and storage-error isolation.
+- `tests/test_v1_final_fixes.py`: 21 regression & 72-hour endurance tests covering crash/power-loss queue recovery, partial completion, interrupted writes, `.bak` fallback, two-layer `OBSERVE_ONLY` suppression across all 3 notify modes, all 13 malformed baseline schemas + `NaN`/`inf` + both-corrupt safe fallback, and persistent queue flash-write bounds.
+- `HARDWARE_VALIDATION_CHECKLIST.md` & `PROJECT_CROSS_VERIFICATION.md`: Complete bench/panel/field physical validation protocol (with bottom-up UPS hold-up estimation marked pending measurement) and final software audit report (`145/145` pytest, `15/15` mutations killed, `26` flat `wokwi_flat/` files).
+
+### Fixed
+- `device/modem_notifier.py`, `device/serial_notifier.py`, `device/telegram_notifier.py`, `core/multi_channel.py`, `main.py`: Enforced `OBSERVE_ONLY` at both event-generation (blocking `SENSOR_FAULT`/`SENSOR_RECOVERED` in `MultiChannelMonitor`) and final dispatch layers (including purging pre-reboot queued operational items); cancelled stale un-transmitted alerts/calls upon recovery or `STATE_RUNNING`.
+- `core/baseline_store.py` & `device/flash_baseline_store.py`: Enforced full strict baseline schema validation (`is_valid_baseline_payload`) before accepting primary OR `.bak` files; consolidated atomic JSON write & validated backup recovery helpers; added safe error status reporting (`has_baseline_storage_error()`) when both files fail.
+- `.gitignore`, `README.md`: Excluded `alert_queue.json*`, `*.tmp`, and `*.bak` from Git; documented Version 1.0 release freeze status and remaining hardware `NOT TESTED` gates (actual Wokwi VM execution, real CT calibration, real SMS, VoLTE calls, backup power sizing, and physical endurance).
+
+## [0.9.0] - Stage 2 Controls, Audit Fixes & Physical Limitation Docs (Hardware Validation Pending)
+### Added
+- `core/sim_scenarios.py`: Pure-Python scripted single-channel simulation engine (`ScenarioCurrentSensor` + `SimNetworkLinkNotifier`) covering all 10 Stage 2 scenarios (`normal`, `one_stops`, `several_stop`, `ground_motor`, `startup_surge`, `high_current`, `total_power_fail`, `recovery`, `sensor_fail`, `network_fail`).
+- `config.py` & `core/monitor_config.py`: `NOTIFY_MODE` (`"sms"` default, `"call"`, `"both"`), `RING_SECONDS = 15`, `CALL_RETRY_LIMIT = 1`, `CALL_MAX_REPEATS = 2`, `CALL_COOLDOWN_MINUTES = 10`, `SIM_SCENARIO = "pot"`, `resolve_notify_mode()`, and `validate_level_thresholds()` boot consistency checker with single-line `[Thresholds]` summary.
+- `tests/test_stage2_and_audit_fixes.py`: 16 regression & Stage 2 tests covering structured call policy, `NOTIFY_MODE`, call retries/cooldowns/repeat limits, idle `AT+CEREG?` link checks, post-reset backoff preservation, dual `DANGER`+`WARNING` suppression, per-channel CT validation, `ch=MAIN` logging, boot threshold validator, and all 10 scripted `SIM_SCENARIO` runs.
+
+### Fixed
+- `core/interfaces.py`, `core/alert_batcher.py`, `device/modem_notifier.py`: Replaced unstructured `"ALERT:"` prefix call trigger with explicit `call_eligible` metadata (`STOPPED`, `BOOT_OFF`, `MAX_AMPS` only — sensor faults never place phone calls). Added `NOTIFY_MODE` routing, call retry (`CALL_RETRY_LIMIT`), duplicate-call cooldown, episode repeat cap with recovery/disarm reset, periodic idle `AT+CEREG?` link check, and post-reset backoff preservation when cellular registration remains active.
+- `device/flash_baseline_store.py`: Implemented `load()` fallback to `baselines.json.bak` when primary `baselines.json` is missing or corrupt.
+- `core/state_machine.py`, `core/multi_channel.py`, `device/adc_current_sensor.py`, `device/serial_notifier.py`, `main.py`: Suppressed redundant `1.6x` `HIGH_WARN` when `MAX_AMPS` ceiling is exceeded/active; updated level-drop wording (`"An aerator or another motor may have stopped. Check the pond."` / `"Multiple motors or large load off?"`); fixed `"ch=MAIN"` and `"MAIN"` sensor fault SMS naming; added `[SIMULATED]` Serial tags, per-channel CT validation in sim mode, and 15 s boot registration grace before queuing `BOOT_SMS`.
+- `README.md` & `PROJECT_CROSS_VERIFICATION.md`: Documented required `5 V` DC UPS/battery backup (`>= 2 A`, `>= 60–90 s`), `SCT-013` sizing, A7670C UART logic-level verification (`1.8 V / 3.3 V`), Stage 2 flags, Section 13 single-phase limits, and post-fix verification results (`124` tests passed, `12/12` mutations killed; hardware validation still pending).
+- `tests/test_adaptive_level.py`, `tests/test_hardening.py`, `tests/test_learned_baseline.py`: Updated assertions for corrected motor-agnostic drop text, `"MAIN"` fault text, and `.bak` restore behaviour.
+
+## [0.8.0] - Reliability Hardening & CI Workflow
+### Added
+- `device/modem_notifier.py`: Queue coalescing by `(kind, channel, number)`, strict priority eviction (never drops `STOPPED`/`DANGER`/total-loss for `REMINDER`/info), critical exponential backoff (`5s, 15s, 60s, 5m, 10m` cap), consolidated offline recovery SMS callback, and `MAX_RX_BUF = 1024` software buffer cap.
+- `core/rms_math.py` & `device/adc_current_sensor.py`: `CT_TYPE` (`"current_output"` / `"voltage_output"`), `CT_FULLSCALE_AMPS`/`CT_FULLSCALE_VOLTS`, boot CT validation & `MAX_AMPS` clip warning, `2%` near-rail `"saturated"` detection, and rate-based minimum sample count on every read (including 1st).
+- `core/learn_manager.py` & `core/multi_channel.py`: Flash save verification + `"Baseline NOT saved to flash"` alert + 60 s retry + `|UNSAVED` status; sensor fault debounce (`3`), `SENSOR_RECOVERED` (`5`), and 1/hr cooldown.
+- `config.py`, `core/monitor_config.py`, `core/state_machine.py`, `main.py`: `BOOT_SMS = True` with `machine.reset_cause()` mapping, and `BOOT_GRACE_LEVEL_SECONDS = 60` for mid-alert restarts.
+- `.github/workflows/tests.yml`: CI workflow running `pytest`, `build_wokwi_flat.py`, and `compileall`.
+- `tests/test_hardening.py`: 6 comprehensive hardening tests (`RH-01`..`RH-06`).
+
+### Changed
+- `README.md` & `docs/`: Fixed `SCT-013-030` `"voltage_output"` config example, documented `BOOT_SMS`, marked `TelegramNotifier` clearly as **EXPERIMENTAL**, and updated SDLC docs.
+- `tests/test_adaptive_level.py`, `tests/test_learned_baseline.py`, `tests/test_phase3_drivers.py`: Adjusted debounced fault sample counts (3 bad / 5 good) and updated retry-give-up test to use an informational `"OK:"` payload.
+
 ## [0.7.3] - Cosmetic Status Line & Boot Output Cleanup
 ### Changed
 - `config.py`, `core/monitor_config.py`, `main.py`: Added stable internal `"id"` (`"1"`..`"4"`) matching `baselines.json` keys and optional `"name"` (default `"MAIN"` for Channel 1 level mode) used for Serial/status lines while keeping SMS wording unchanged.

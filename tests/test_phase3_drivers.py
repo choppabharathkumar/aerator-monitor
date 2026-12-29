@@ -235,7 +235,7 @@ def test_modem_notifier_error_response_3_retries_gives_up_reports_failure_and_re
         clock.advance_ms(50)
     assert modem.is_ready() is True
 
-    modem.send_alert("ALERT: Test retry")
+    modem.send_alert("OK: Test retry")
     for _ in range(25):
         modem.tick()
         clock.advance_ms(1000)

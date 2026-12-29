@@ -74,12 +74,20 @@ class LearnManager:
         self._stored_baselines = {}
         self._last_rejections = {}
         self._batcher = None
+        self._baseline_unsaved = False
+        self._unsaved_notified = False
+        self._last_save_attempt_ms = 0
+        self._pending_save_backup = False
 
     def state(self) -> str:
         return self._state
 
     def is_learning(self) -> bool:
         return self._state == self.STATE_LEARNING
+
+    def has_unsaved_baseline(self) -> bool:
+        """Return True if the latest learned baseline has not yet written to flash."""
+        return self._baseline_unsaved
 
     def last_rejections(self) -> dict:
         return dict(self._last_rejections)
@@ -342,11 +350,34 @@ class LearnManager:
         for chunk in chunks:
             self._notifier.send_alert(chunk)
 
-    def _save_store(self, create_backup: bool) -> None:
+    def _save_store(self, create_backup: bool) -> bool:
         if self._store is None:
-            return
+            self._baseline_unsaved = False
+            return True
+        self._last_save_attempt_ms = self._clock.now_ms()
         payload = build_baseline_payload(self._stored_baselines)
-        self._store.save(payload, create_backup=create_backup)
+        ok = False
+        try:
+            ok = bool(self._store.save(payload, create_backup=create_backup))
+        except Exception as exc:
+            print("[LEARN] ERROR saving baseline store: {}".format(exc))
+            ok = False
+
+        if ok:
+            if self._baseline_unsaved:
+                print("[LEARN] Unsaved baseline written to flash on retry.")
+            self._baseline_unsaved = False
+            self._unsaved_notified = False
+            self._pending_save_backup = False
+            return True
+
+        self._baseline_unsaved = True
+        self._pending_save_backup = bool(self._pending_save_backup or create_backup)
+        print("[WARN] Baseline NOT saved to flash; keeping in memory and retrying.")
+        if not self._unsaved_notified:
+            self._unsaved_notified = True
+            self._notifier.send_alert("Baseline NOT saved to flash")
+        return False
 
     def _commit_confirmed_baselines(self, slots, enabled_indices) -> None:
         by_name = {slots[i].name: slots[i] for i in enabled_indices}
@@ -587,5 +618,8 @@ class LearnManager:
                 self._confirm_faults = {}
                 self._pre_learn_states = {}
                 self._state = self.STATE_IDLE
+
+        if self._baseline_unsaved and self._clock.diff_ms(now, self._last_save_attempt_ms) >= 60000:
+            self._save_store(create_backup=self._pending_save_backup)
 
         return self._state

@@ -4,10 +4,15 @@ secrets.py
 # Generated flat build for Wokwi Web
 wokwi_flat/
 
-# Persistent learned baselines on flash/local tests
+# Persistent learned baselines & critical alert queues on flash/local tests
 baselines.json
 baselines.json.tmp
 baselines.json.bak
+alert_queue.json
+alert_queue.json.tmp
+alert_queue.json.bak
+*.tmp
+*.bak
 
 # Python bytecode & caches
 __pycache__/

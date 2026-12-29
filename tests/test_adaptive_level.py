@@ -323,7 +323,7 @@ def test_level_partial_drop_large_drop_hint_and_recovery():
     sensor.amps = 14.8
     _step(mon, clock, 35)
     assert len(notifier.messages) == 1
-    assert notifier.messages[0] == "ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator may have stopped. Pond1"
+    assert notifier.messages[0] == "ALERT: Current dropped 3.4A (now 14.8A, normal 18.2A). An aerator or another motor may have stopped. Check the pond. Pond1"
     assert len(notifier.messages[0]) <= 160
 
     # Recovery: >= 18.2 - 0.6*2.0 = 17.0A for 10s
@@ -333,13 +333,13 @@ def test_level_partial_drop_large_drop_hint_and_recovery():
     assert len(notifier.messages) == 2
     assert "OK: Current normal again (17.2A, normal 18.2A)." in notifier.messages[1]
 
-    # Large drop (>= 8.0A, yet >= 0.2*18.2 = 3.64A): 8.2A (drop 10.0A) -> adds Ground motor hint
+    # Large drop (>= 8.0A, yet >= 0.2*18.2 = 3.64A): 8.2A (drop 10.0A) -> adds large-drop hint
     notifier.messages.clear()
     sensor.amps = 8.2
     _step(mon, clock, 35)
     assert len(notifier.messages) == 1
     msg = notifier.messages[0]
-    assert "Ground motor off? Press LEARN twice if intended." in msg
+    assert "Multiple motors or large load off? Press LEARN twice if intended." in msg
     assert len(msg) <= 160
 
 
@@ -786,16 +786,16 @@ def test_level_refuses_min_learn_amps_in_total_loss_and_other_states_and_keeps_r
     _step(mon, clock, 600)
     assert any("REMINDER 1/6" in m for m in notifier.messages)
 
-    # Active sensor fault -> refused immediately before learning
+    # Active sensor fault (debounced over 3 readings) -> refused immediately before learning
     sensor.valid = False
-    _step(mon, clock, 1)
+    _step(mon, clock, 3)
     assert mon.slots()[0].fault_active is True
     assert mon.trigger_learn() == LearnManager.STATE_IDLE
 
-    # Clear fault, then DISARMED -> refused immediately; BOOT at 0.2A -> rejected (< 0.5A)
+    # Clear fault (debounced over 5 valid readings), then DISARMED -> refused; BOOT at 0.2A -> rejected (< 0.5A)
     sensor.valid = True
     sensor.amps = 0.2
-    _step(mon, clock, 1)
+    _step(mon, clock, 5)
     assert mon.slots()[0].fault_active is False
     mon.toggle_arm_all()
     assert mon.slots()[0].machine.state() == STATE_DISARMED
@@ -1216,12 +1216,12 @@ def test_cosmetic_main_status_line_suffixes_and_hidden_disabled_boot_lines(capsy
     assert mon.format_status_line() == "MAIN: 20.5A (RUN) | Pond: Pond1"
     assert "1" in store.data["channels"]
 
-    # Sensor fault suffix on MAIN, SMS text still says "Aerator 1"
+    # Sensor fault suffix on MAIN (debounced over 3 bad reads)
     notifier.messages.clear()
     sensors["1"].valid = False
-    _step(mon, clock, 1)
+    _step(mon, clock, 3)
     assert mon.format_status_line() == "MAIN: FAULT | Pond: Pond1"
-    assert notifier.messages[-1] == "ALERT: Sensor problem on Aerator 1. Pond1"
+    assert notifier.messages[-1] == "ALERT: Sensor problem on MAIN. Pond1"
 
     # BOOT<X.XA suffix kept on MAIN line (stuck in BOOT > 30s with current > 0.3A)
     sensors["1"].valid = True

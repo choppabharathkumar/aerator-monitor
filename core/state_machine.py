@@ -191,11 +191,19 @@ class AeratorStateMachine:
             return True
         return self._notifier.send_alert(msg)
 
-    def emit_boot_online(self) -> bool:
-        msg = "Aerator Monitor online. Signal: {}. {}.".format(
-            self._notifier.signal_strength(),
-            "Disarmed" if self._state == STATE_DISARMED else "Armed",
-        )
+    def emit_boot_online(self, reset_reason=None) -> bool:
+        armed_word = "Disarmed" if self._state == STATE_DISARMED else "Armed"
+        if reset_reason is not None:
+            msg = "Aerator Monitor online. Signal: {}. {}. Reset: {}.".format(
+                self._notifier.signal_strength(),
+                armed_word,
+                reset_reason,
+            )
+        else:
+            msg = "Aerator Monitor online. Signal: {}. {}.".format(
+                self._notifier.signal_strength(),
+                armed_word,
+            )
         return self._notifier.send_alert(msg)
 
     def _clear_timers_and_counters(self) -> None:
@@ -300,10 +308,10 @@ class AeratorStateMachine:
             )
         drop = max(0.0, b_amps - amps)
         if drop >= self._cfg.large_drop_amps:
-            return "ALERT: Current dropped {:.1f}A (now {:.1f}A, normal {:.1f}A). Ground motor off? Press LEARN twice if intended. {}".format(
+            return "ALERT: Current dropped {:.1f}A (now {:.1f}A, normal {:.1f}A). Multiple motors or large load off? Press LEARN twice if intended. {}".format(
                 drop, amps, b_amps, self._cfg.pond_name
             )
-        return "ALERT: Current dropped {:.1f}A (now {:.1f}A, normal {:.1f}A). An aerator may have stopped. {}".format(
+        return "ALERT: Current dropped {:.1f}A (now {:.1f}A, normal {:.1f}A). An aerator or another motor may have stopped. Check the pond. {}".format(
             drop, amps, b_amps, self._cfg.pond_name
         )
 
@@ -639,8 +647,14 @@ class AeratorStateMachine:
         Level-mode high-current checks:
         - Strong warning when > 1.6 * B for 10 s (repeats every 10 min, max 3; recovers < 1.3 * B for 30 s).
         - Supersedes the mild > 1.3 * B (60 s, once/hr) notice for the same event.
+        - Suppressed while absolute MAX_AMPS ceiling DANGER is active/exceeded to avoid duplicate alerts.
         """
         if self._baseline_amps is None or self._state == STATE_DISARMED:
+            return
+        if self._max_amps_active or (self._cfg.max_amps > 0.0 and amps > self._cfg.max_amps):
+            self._high_warn_since_ms = None
+            self._overload_since_ms = None
+            self._overload_active = False
             return
         b_amps = self._baseline_amps
         high_warn_thresh = b_amps * self._cfg.high_warn_fraction
@@ -831,7 +845,7 @@ class AeratorStateMachine:
         else:
             drop_thresh = b_amps - self._cfg.alert_drop_amps
             rec_thresh = b_amps - (self._cfg.level_recover_fraction * self._cfg.alert_drop_amps)
-            is_degraded = amps < drop_thresh
+            is_degraded = (amps < drop_thresh) or (amps < self._cfg.min_run_amps)
             is_recovered = amps >= rec_thresh
             is_total = (amps < 0.2 * b_amps) or (amps < self._cfg.min_run_amps)
 
@@ -857,7 +871,10 @@ class AeratorStateMachine:
                 and self._boot_since_ms is not None
                 and is_degraded
             ):
-                grace_ms = int(self._cfg.boot_grace_minutes) * 60000
+                if b_amps is not None:
+                    grace_ms = int(self._cfg.boot_grace_level_seconds) * 1000
+                else:
+                    grace_ms = int(self._cfg.boot_grace_minutes) * 60000
                 if self._clock.diff_ms(now, self._boot_since_ms) >= grace_ms:
                     self._send_boot_grace_alert(amps, now, 1)
 

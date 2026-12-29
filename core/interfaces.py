@@ -46,6 +46,16 @@ class INotifier:
         """
         raise NotImplementedError
 
+    def send_alert_with_meta(
+        self,
+        message: str,
+        kind: str = "",
+        channel: str = "",
+        call_eligible=None,
+    ) -> bool:
+        """Optional structured alert entry point; falls back to `send_alert()`."""
+        return self.send_alert(message)
+
     def tick(self) -> None:
         """Advance any non-blocking background send state machine."""
         raise NotImplementedError
@@ -59,6 +69,44 @@ class INotifier:
         return "N/A"
 
 
+OBSERVE_ONLY_ALLOWED_KINDS = ("ALIVE", "BOOT_SMS", "BOOT_ONLINE", "LEARN")
+
+
+def classify_notification_text(message: str) -> str:
+    """Classify plain SMS text when callers use `send_alert()` without explicit `kind`."""
+    if message.startswith("DANGER:"):
+        return "MAX_AMPS"
+    if message.startswith("ALERT: Sensor problem"):
+        return "SENSOR_FAULT"
+    if message.startswith("ALERT:"):
+        return "STOPPED"
+    if message.startswith("REMINDER"):
+        return "REMINDER"
+    if message.startswith("WARNING:"):
+        return "HIGH_WARN"
+    if message.startswith("OK: Sensor recovered"):
+        return "SENSOR_RECOVERED"
+    if message.startswith("OK: High current cleared"):
+        return "HIGH_WARN_OK"
+    if message.startswith("OK: Current") and "below limit" in message:
+        return "MAX_AMPS_OK"
+    if message.startswith("OK:"):
+        return "RECOVERED"
+    if message.startswith("Current higher than learned:"):
+        return "HIGH_CURRENT"
+    if message.startswith("Aerator Monitor online."):
+        return "BOOT_SMS"
+    if message.startswith("Alive."):
+        return "ALIVE"
+    if (
+        message.startswith("Learned ")
+        or message.startswith("Learn would LOWER")
+        or message.startswith("New baseline")
+    ):
+        return "LEARN"
+    return "INFO"
+
+
 class IBaselineStore:
     """Persistent storage interface for learned per-channel baselines."""
 
@@ -68,4 +116,16 @@ class IBaselineStore:
 
     def save(self, data: dict, create_backup: bool = False) -> bool:
         """Persist baseline dict atomically (optionally keeping a .bak copy first)."""
+        raise NotImplementedError
+
+
+class IAlertQueueStore:
+    """Persistent flash-backed storage interface for pending critical alerts & calls."""
+
+    def load(self):
+        """Load persisted critical queue payload dict (or None if missing/corrupt)."""
+        raise NotImplementedError
+
+    def save(self, data: dict, create_backup: bool = True) -> bool:
+        """Atomically persist critical queue payload dict (returning False on error)."""
         raise NotImplementedError

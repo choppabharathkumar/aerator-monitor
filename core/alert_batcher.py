@@ -20,6 +20,22 @@ def _is_plain_ascii(text: str) -> bool:
     return True
 
 
+def _send_notifier_msg(
+    notifier: INotifier,
+    message: str,
+    kind: str = "",
+    channel: str = "",
+    call_eligible=None,
+) -> bool:
+    fn = getattr(notifier, "send_alert_with_meta", None)
+    if fn is not None:
+        try:
+            return fn(message, kind=kind, channel=channel, call_eligible=call_eligible)
+        except TypeError:
+            return fn(message, kind=kind, channel=channel)
+    return notifier.send_alert(message)
+
+
 def _sort_channel_names(items):
     def key_fn(item):
         name = item[0]
@@ -31,6 +47,7 @@ class AlertBatcher:
     """Groups simultaneous or near-simultaneous channel alerts into concise SMS."""
 
     MAX_SMS_CHARS = 160
+    _CALL_ELIGIBLE_KINDS = ("STOPPED", "BOOT_OFF", "MAX_AMPS")
     _KIND_ORDER = (
         "MAX_AMPS",
         "STOPPED",
@@ -45,6 +62,7 @@ class AlertBatcher:
         "OVERLOAD",
         "OVERLOAD_OK",
         "SENSOR_FAULT",
+        "SENSOR_RECOVERED",
         "ALIVE",
     )
 
@@ -123,38 +141,65 @@ class AlertBatcher:
             return "OK: Wires {} current normal again. {}".format(names_csv, self._pond_name)
         if kind == "SENSOR_FAULT":
             return "ALERT: Sensor problem on Aerators {}. {}".format(names_csv, self._pond_name)
+        if kind == "SENSOR_RECOVERED":
+            return "OK: Sensors {} recovered. {}".format(names_csv, self._pond_name)
         return "ALIVE: Aerators {} OK. {}".format(names_csv, self._pond_name)
 
     def _flush_kinds(self, items_dict) -> int:
         if not items_dict:
             return 0
 
-        per_kind_msgs = []
+        per_kind_entries = []
         for kind in self._KIND_ORDER:
             bucket = items_dict.get(kind)
             if bucket:
-                per_kind_msgs.append(self._format_group_message(kind, list(bucket.values())))
+                vals = list(bucket.values())
+                ch_key = ",".join(item[0] for item in _sort_channel_names(vals))
+                per_kind_entries.append((kind, ch_key, self._format_group_message(kind, vals)))
 
         for kind, bucket in items_dict.items():
             if kind not in self._KIND_ORDER and bucket:
-                per_kind_msgs.append(self._format_group_message(kind, list(bucket.values())))
+                vals = list(bucket.values())
+                ch_key = ",".join(item[0] for item in _sort_channel_names(vals))
+                per_kind_entries.append((kind, ch_key, self._format_group_message(kind, vals)))
 
-        if not per_kind_msgs:
+        if not per_kind_entries:
             return 0
 
-        if len(per_kind_msgs) == 1:
-            self._notifier.send_alert(per_kind_msgs[0])
+        if len(per_kind_entries) == 1:
+            kind, ch_key, msg = per_kind_entries[0]
+            _send_notifier_msg(
+                self._notifier,
+                msg,
+                kind=kind,
+                channel=ch_key,
+                call_eligible=(kind in self._CALL_ELIGIBLE_KINDS),
+            )
             return 1
 
         # Mixed events rule: combine into one SMS ONLY if <= 160 ASCII chars; never truncate silently
-        combined = " | ".join(per_kind_msgs)
+        combined = " | ".join(entry[2] for entry in per_kind_entries)
         if len(combined) <= self.MAX_SMS_CHARS and _is_plain_ascii(combined):
-            self._notifier.send_alert(combined)
+            top_kind = per_kind_entries[0][0]
+            any_call = any(entry[0] in self._CALL_ELIGIBLE_KINDS for entry in per_kind_entries)
+            _send_notifier_msg(
+                self._notifier,
+                combined,
+                kind=top_kind,
+                channel="MIXED",
+                call_eligible=any_call,
+            )
             return 1
 
         sent = 0
-        for msg in per_kind_msgs:
-            self._notifier.send_alert(msg)
+        for kind, ch_key, msg in per_kind_entries:
+            _send_notifier_msg(
+                self._notifier,
+                msg,
+                kind=kind,
+                channel=ch_key,
+                call_eligible=(kind in self._CALL_ELIGIBLE_KINDS),
+            )
             sent += 1
         return sent
 

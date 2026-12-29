@@ -24,15 +24,29 @@ MODEM_BAUD = 115200
 # ---------------------------------------------------------------------------
 # Current Sensor & Calibration Constants (SCT-013 family)
 # ---------------------------------------------------------------------------
-USE_SIM_SENSOR = True       # True = Wokwi pots (0-10 A); False = real CT clamps (Phase 3)
+USE_SIM_SENSOR = True       # True = Wokwi pot/scenario; False = real CT clamp
+SIM_SCENARIO = "pot"        # "pot" (interactive Wokwi knob) or scripted: normal, one_stops,
+                            # several_stop, ground_motor, startup_surge, high_current,
+                            # total_power_fail, recovery, sensor_fail, network_fail
 SIM_MAX_AMPS = 10.0         # Full-scale amps represented by 3.3 V on each Wokwi potentiometer
 
 # Replace these with your chosen SCT-013 model values and tune CAL_FACTOR per channel
-CT_RATIO = 2000.0           # Turns ratio (e.g., SCT-013-000 100A:50mA = 2000.0)
-BURDEN_OHMS = 33.0          # Burden resistor value in ohms (1.0 if using voltage-output model + scale)
+CT_TYPE = "current_output"  # "current_output" (e.g. SCT-013-000) or "voltage_output" (e.g. SCT-013-030)
+CT_RATIO = 2000.0           # Turns ratio (used for "current_output", e.g., 100A:50mA = 2000.0)
+BURDEN_OHMS = 33.0          # Burden resistor ohms (used for "current_output")
+CT_FULLSCALE_AMPS = 30.0    # Rated full-scale amps (used for "voltage_output", e.g. SCT-013-030)
+CT_FULLSCALE_VOLTS = 1.0    # Rated RMS volts at full scale (used for "voltage_output", e.g. 1.0 V)
 CAL_FACTOR = 1.0            # Default calibration multiplier
 MAINS_FREQ_HZ = 50          # India grid frequency (50 Hz -> 20 ms per cycle)
 ADC_CYCLES = 5              # Sample 5 whole AC cycles (100 ms window) per channel
+ADC_MIN_SAMPLES_PER_CYCLE = 20.0 # Minimum ADC samples required per 50 Hz cycle
+ADC_CLIP_TOLERANCE_PCT = 2.0     # Flag samples within 2% of 0 V or 3.3 V rails
+ADC_CLIP_SHARE_PCT = 2.0         # Flag "saturated" if >= 2% of samples clip near rails
+
+# Sensor fault debouncing & SMS rate limit
+FAULT_DEBOUNCE_SAMPLES = 3       # Consecutive fault reads before alerting
+FAULT_RECOVER_SAMPLES = 5        # Consecutive good reads before clearing fault
+FAULT_SMS_COOLDOWN_MINUTES = 60  # At most 1 fault SMS per hour per channel
 
 # ---------------------------------------------------------------------------
 # Sampling & Smoothing
@@ -146,6 +160,7 @@ LEARN_SANITY_PCT = 40.0     # Warn if learned unit amps differs >40% from expect
 RELEARN_DIFF_PCT = 25.0     # Threshold-mode confirmation if new baseline differs >25%
 RELEARN_CONFIRM_SECONDS = 30
 BASELINE_FILE = "baselines.json"
+ALERT_QUEUE_FILE = "alert_queue.json"
 
 OVERLOAD_FRACTION = 1.5         # Shared-wire warning if current > 1.5 * learned baseline
 OVERLOAD_RECOVER_FRACTION = 1.3 # Recovery note when current returns < 1.3 * baseline
@@ -159,7 +174,8 @@ OVERLOAD_MAX_REPEATS = 3        # Maximum hourly repeats after initial warning
 # below are seconds/minutes/1-day, far below that limit.
 # ---------------------------------------------------------------------------
 ARM_ON_FIRST_RUN = True     # Wait until first confirmed run after boot before alerting
-BOOT_GRACE_MINUTES = 10     # If still off after 10 min since boot (when alert_if_off_at_boot=True), alert
+BOOT_GRACE_MINUTES = 10     # If still off after 10 min since boot (no baseline/threshold mode), alert
+BOOT_GRACE_LEVEL_SECONDS = 60 # In level mode with stored baseline, alert after 60 s if still degraded at boot
 ALERT_DELAY_SECONDS = 30    # Must stay stopped for 30 s before entering STOPPED_ALERTED
 REMIND_EVERY_MINUTES = 10   # Resend reminder every 10 min while still stopped
 MAX_REMINDERS = 6           # Stop sending reminders after 6 reminders
@@ -171,13 +187,19 @@ DAILY_ALIVE_MINUTES = 1440  # 24 hours (1440 min)
 # ---------------------------------------------------------------------------
 # Notifier & Feature Flags (Safe Wokwi defaults)
 # ---------------------------------------------------------------------------
-USE_MODEM = False           # False = print SMS to Serial/REPL; True = send via A7670C
+USE_MODEM = False           # False = print SIMULATED SMS/calls to Serial; True = send via A7670C
+NOTIFY_MODE = "sms"         # "sms" (default until VoLTE validated), "call", or "both" (calls EXPERIMENTAL)
+BOOT_SMS = True             # True = send boot banner SMS with reset reason
 OBSERVE_ONLY = False        # True = send only daily summary & boot/learn SMS (no alerts/calls)
 CALIBRATION_MODE = False    # True = print raw ADC RMS and Irms every 1 s
-MODEM_TEST_MODE = False     # True = send one test SMS on boot
-ENABLE_CALL = False         # Experimental: place a short ring call after alert (needs VoLTE)
-CALL_RING_SECONDS = 15      # Hang up after 15 s if ENABLE_CALL is True
-USE_TELEGRAM = False        # Optional Wi-Fi hotspot Telegram alert fallback
+MODEM_TEST_MODE = False     # Extra modem boot test flag (kept False cleanly)
+ENABLE_CALL = False         # Legacy alias: True upgrades NOTIFY_MODE="sms" -> "both" (EXPERIMENTAL, needs VoLTE)
+RING_SECONDS = 15           # Ring duration (seconds) before ATH hangup in call/both mode
+CALL_RING_SECONDS = 15      # Backward-compatible alias for RING_SECONDS
+CALL_RETRY_LIMIT = 1        # Max retries per phone number on failed/timed-out call dial (2 attempts total)
+CALL_MAX_REPEATS = 2        # Max repeated critical call triggers per alert episode
+CALL_COOLDOWN_MINUTES = 10  # Duplicate-call cooldown window (minutes) per (kind, number)
+USE_TELEGRAM = False        # Optional Wi-Fi hotspot Telegram alert fallback (EXPERIMENTAL / untested)
 
 # ---------------------------------------------------------------------------
 # Watchdog & Cooperative Loop Timing
